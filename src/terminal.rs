@@ -6,7 +6,7 @@
 use crate::theme::ThemePalette;
 use eframe::egui::{self, FontId, Key, Modifiers, RichText, ScrollArea, TextEdit, Ui};
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 
@@ -104,18 +104,26 @@ impl Terminal {
         self.spawn(command.into());
     }
 
+    pub fn run_script(&mut self, script: &Path, args: &[String], cwd: &Path) {
+        if self.running {
+            self.info("A command is already running. Wait for it to finish or clear the terminal.");
+            return;
+        }
+        let mut process = Command::new("bash");
+        process
+            .args(["-c", "exec bash \"$@\" 2>&1", "kodemo-plugin"])
+            .arg(script)
+            .args(args)
+            .current_dir(cwd);
+        self.info(format!("Plugin folder: {}", cwd.display()));
+        self.start_process(format!("bash {} {:?}", script.display(), args), process, false);
+    }
+
     fn spawn(&mut self, command: String) {
         let command = command.trim().to_owned();
         if command.is_empty() {
             return;
         }
-        self.history_index = None;
-        self.history.retain(|item| item != &command);
-        self.history.push(command.clone());
-        self.lines.push(TermLine {
-            kind: LineKind::Command,
-            text: command.clone(),
-        });
         // The shell's own exit status is the command's: no `$?`/`$status`
         // probe is appended. That probe was POSIX-only and made fish reject
         // every command line with exit code 127 before it ran anything.
@@ -125,7 +133,21 @@ impl Terminal {
         process
             .arg("-lc")
             .arg(script)
-            .current_dir(&self.cwd)
+            .current_dir(&self.cwd);
+        self.start_process(command, process, true);
+    }
+
+    fn start_process(&mut self, command: String, mut process: Command, remember: bool) {
+        if remember {
+            self.history_index = None;
+            self.history.retain(|item| item != &command);
+            self.history.push(command.clone());
+        }
+        self.lines.push(TermLine {
+            kind: LineKind::Command,
+            text: command,
+        });
+        process
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -365,12 +387,37 @@ fn strip_ansi(line: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::strip_ansi;
+    use super::{strip_ansi, Terminal};
 
     #[test]
     fn strips_colour_and_osc_sequences() {
         assert_eq!(strip_ansi("\u{1b}[1;32mOS\u{1b}[0m: Linux"), "OS: Linux");
         assert_eq!(strip_ansi("\u{1b}]8;;https://x\u{7}link"), "link");
         assert_eq!(strip_ansi("plain\r"), "plain");
+    }
+
+    #[test]
+    fn plugin_script_uses_selected_folder_and_exact_arguments() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "kodemo plugin's folder-{}-{unique}", std::process::id()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let script = root.join("plugin script.sh");
+        std::fs::write(&script, "printf '%s' \"$1\" > result.txt\nprintf 'plugin error\\n' >&2\n").unwrap();
+        let mut terminal = Terminal::new(std::env::temp_dir());
+        terminal.run_script(&script, &["value with 'quotes'".to_owned()], &root);
+        assert!(terminal.running);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while terminal.running && std::time::Instant::now() < deadline {
+            terminal.poll();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!terminal.running);
+        assert_eq!(std::fs::read_to_string(root.join("result.txt")).unwrap(), "value with 'quotes'");
+        assert!(terminal.lines.iter().any(|line| line.text == "plugin error"));
+        assert_eq!(terminal.cwd, std::env::temp_dir());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

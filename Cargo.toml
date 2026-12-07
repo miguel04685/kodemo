@@ -26,6 +26,7 @@ egui-winit = { path = "vendor/egui-winit" }
 [dependencies]
 eframe = { version = "=0.31.1", default-features = false, features = [
     "glow",
+    "wayland",
     "x11",
 ] }
 egui = { version = "=0.31.1", features = ["serde"] }

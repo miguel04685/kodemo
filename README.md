@@ -39,9 +39,11 @@ Linux (`.deb`, AppImage), Windows (`.exe`), macOS (`.dmg`). Runs on OpenGL 2.0 h
 
 VS Code–style layout, syntax highlighting, line numbers, font ligatures, command palette, file tree, right-click **Select All**, word wrap on by default, automatic HTML/bracket/quote closing, diacritics input, and a color popup that appears while you type `#hex`, `rgb(...)` or a CSS color name. Comment-aware highlighting ignores keywords inside HTML `<!-- -->`, CSS `/* */`, PHP `//`, `#` and `/* */` blocks, and other language comment styles. New files stay as unsaved buffers until **Ctrl+S**. Ctrl+= and Ctrl+- zoom only the editor text; the rest of the UI stays put. Scroll over the tab strip to switch files.
 
+Drag to select text immediately; use the mouse wheel, trackpad scrolling, or scrollbars to scroll the editor. Drag-to-scroll is disabled in the editor, including for touch.
+
 ### 🌍 Languages
 
-Rust, Python, JavaScript, TypeScript, HTML, CSS, JSON, Markdown, TOML, YAML, Shell, SQL, C, C++, C#, Java, Go, PHP, Kotlin, Lua, Swift, Ruby, Dart, Scala, R, Perl, Elixir, Haskell, Zig, Nim, Julia, PowerShell, Assembly, Solidity, Objective-C and Groovy. Local word suggestions include language keywords, standard-library names, identifiers from the open file, and ready-to-run compile/test commands on an empty line.
+Rust, Python, JavaScript, TypeScript, HTML, CSS, JSON, Markdown, TOML, YAML, Shell, SQL, C, C++, C#, Java, Go, PHP, Kotlin, Lua, Swift, Ruby, Dart, Scala, R, Perl, Elixir, Haskell, Zig, Nim, Julia, PowerShell, Assembly, Solidity, Objective-C and Groovy. Local word suggestions include language keywords, standard-library names, identifiers from the open file, and ready-to-run compile/test commands on an empty line. The AI ghost and suggestion list can appear together: use Up/Down and Tab or click to choose a word or the AI entry. Ctrl+Enter accepts the AI suggestion directly while the list is open; Esc dismisses the list.
 
 ### 🤖 Local AI ghost autocomplete
 
@@ -72,6 +74,15 @@ Hover an image, SVG, video or audio file in the explorer, file picker or an edit
 ### 🛠️ Terminal and diagnostics
 
 Type any command in the built-in terminal and press Enter — `fastfetch`, `ls`, `git status`, a compiler or a script all behave like a normal shell, with history and a workspace-relative working folder. Commands can also be inserted from the editor's right-click menu (selection or file path included). Compiler and interpreter output is parsed into **Problems**, with the error/warning count in the status bar; click a problem to jump to its file and line. Before Run or Compile starts, Kodemo checks the command against `PATH`, so a missing executable (`python3`, `lua`, `node`, `gcc`, `javac`, `ruby`, `php` and many others) is reported immediately with every missing program in one dialog; the same detection also catches shell errors in bash, zsh, fish and dash wording. Kodemo offers to install the matching apt packages through `pkexec`, with the install streamed in the terminal. Errors and crashes have optional sound cues.
+
+The Explorer refreshes when a terminal command finishes, including plugin commands that generate project files.
+Click a file or folder in the Explorer, then use Up/Down to navigate, Shift+Up/Down or Shift-click to select a range, and Ctrl-click (Cmd-click on macOS) to toggle individual items. Delete opens a confirmation before permanently deleting the selected items, including folder contents.
+
+### Plugins
+
+Kodemo loads plugin manifests from `~/.local/share/kodemo/plugins/<plugin>/kodemo-plugin.json` and `<workspace>/.kodemo/plugins/<plugin>/kodemo-plugin.json` when the workspace opens. Plugins can add top-bar menus and folder context-menu actions. Top-bar actions run in the workspace; folder actions run in the folder clicked. Plugin scripts run with your user permissions, so install only plugins you trust. VS Code extensions cannot run directly in Kodemo.
+
+See the [plugin authoring guide](PLUGINS.md) for the manifest format and a complete example.
 
 ### 🎨 Appearance and setup
 
@@ -108,7 +119,7 @@ Kodemo targets machines that other IDEs have left behind.
 | Disk | 40 MB without AI · **~450 MB** with the Q4_0 model · ~550 MB with Q4_K_M |
 | GPU | OpenGL 2.0, or Mesa's software renderer |
 | Display | 1024 × 600 |
-| OS | Linux (X11; Wayland through XWayland), Windows 10, macOS 11 |
+| OS | Linux (X11 or Wayland), Windows 10, macOS 11 |
 | Libraries | `libgl1`, `libx11-6`, `libxkbcommon0`, `libfontconfig1`, `libwebkit2gtk-4.1-0`, `curl` |
 | Optional | `git` for the Git panel, `ffmpeg`/`ffprobe` for SVG and video hover previews, `mpv`/`ffplay` for video hover sound, `pw-play`/`paplay`/`aplay` for low-latency UI cues |
 

@@ -1,5 +1,6 @@
 use crate::fs_util::{self, Entry};
 use crate::icons::{self, Icon};
+use crate::plugins::InstalledPlugin;
 use crate::settings::Lang;
 use crate::theme::{alpha, ThemePalette};
 use eframe::egui::{self, Color32, FontId, Frame, Rect, Sense, Ui, Vec2};
@@ -13,18 +14,22 @@ pub enum ExplorerAction {
     NewFile(PathBuf),
     NewFolder(PathBuf),
     Rename(PathBuf),
-    Delete(PathBuf),
+    Delete(Vec<PathBuf>),
     CopyPath(PathBuf),
     Reveal(PathBuf),
     ToggleHidden,
     Refresh,
     OpenFolder,
+    RunPlugin { script: PathBuf, args: Vec<String>, folder: PathBuf },
 }
 
 pub struct Explorer {
     pub root: Option<PathBuf>,
     pub expanded: HashSet<PathBuf>,
     pub selected: Option<PathBuf>,
+    selected_paths: HashSet<PathBuf>,
+    selection_anchor: Option<PathBuf>,
+    scroll_to: Option<PathBuf>,
     pub show_hidden: bool,
     pub hovered: Option<(PathBuf, Rect)>,
     children: HashMap<PathBuf, Vec<Entry>>,
@@ -38,6 +43,9 @@ impl Default for Explorer {
             root: None,
             expanded: HashSet::new(),
             selected: None,
+            selected_paths: HashSet::new(),
+            selection_anchor: None,
+            scroll_to: None,
             show_hidden: false,
             hovered: None,
             children: HashMap::new(),
@@ -52,6 +60,9 @@ impl Explorer {
         self.root = root;
         self.expanded.clear();
         self.selected = None;
+        self.selected_paths.clear();
+        self.selection_anchor = None;
+        self.scroll_to = None;
         self.children.clear();
         self.errors.clear();
         let hidden = self.show_hidden;
@@ -116,6 +127,70 @@ impl Explorer {
         self.root.clone().unwrap_or_else(|| crate::settings::home_dir())
     }
 
+    pub fn select_one(&mut self, path: PathBuf) {
+        self.selected_paths.clear();
+        self.selected_paths.insert(path.clone());
+        self.selection_anchor = Some(path.clone());
+        self.selected = Some(path);
+    }
+
+    pub fn remove_deleted(&mut self, path: &Path) {
+        self.selected_paths.retain(|p| !p.starts_with(path));
+        self.expanded.retain(|p| !p.starts_with(path));
+        self.children.retain(|p, _| !p.starts_with(path));
+        if self.selected.as_ref().is_some_and(|p| p.starts_with(path)) {
+            self.selected = self.selected_visible().into_iter().next();
+        }
+        if self.selection_anchor.as_ref().is_some_and(|p| p.starts_with(path)) {
+            self.selection_anchor = self.selected.clone();
+        }
+    }
+
+    fn visible_paths(&self) -> Vec<PathBuf> {
+        fn append(explorer: &Explorer, dir: &Path, paths: &mut Vec<PathBuf>) {
+            if let Some(entries) = explorer.children.get(dir) {
+                for entry in entries {
+                    if entry.hidden && !explorer.show_hidden {
+                        continue;
+                    }
+                    paths.push(entry.path.clone());
+                    if entry.is_dir && explorer.expanded.contains(&entry.path) {
+                        append(explorer, &entry.path, paths);
+                    }
+                }
+            }
+        }
+        let mut paths = Vec::new();
+        if let Some(root) = &self.root {
+            append(self, root, &mut paths);
+        }
+        paths
+    }
+
+    fn select_range(&mut self, target: &Path, visible: &[PathBuf]) {
+        let Some(end) = visible.iter().position(|p| p == target) else {
+            return;
+        };
+        let start = self.selection_anchor.as_ref()
+            .and_then(|anchor| visible.iter().position(|p| p == anchor))
+            .unwrap_or(end);
+        self.selected_paths = visible[start.min(end)..=start.max(end)].iter().cloned().collect();
+        self.selected = Some(target.to_path_buf());
+        if self.selection_anchor.as_ref().is_none_or(|anchor| !visible.contains(anchor)) {
+            self.selection_anchor = Some(target.to_path_buf());
+        }
+    }
+
+    fn selected_visible(&self) -> Vec<PathBuf> {
+        self.visible_paths().into_iter()
+            .filter(|path| self.selected_paths.contains(path))
+            .collect()
+    }
+
+    fn focus_id() -> egui::Id {
+        egui::Id::new("kodemo-explorer-keyboard")
+    }
+
     pub fn show(
         &mut self,
         ui: &mut Ui,
@@ -124,6 +199,8 @@ impl Explorer {
         show_hidden: bool,
         active_path: Option<&Path>,
         gutter: f32,
+        plugins: &[InstalledPlugin],
+        keyboard_enabled: bool,
     ) -> Option<ExplorerAction> {
         if self.show_hidden != show_hidden {
             self.set_show_hidden(show_hidden);
@@ -168,8 +245,31 @@ impl Explorer {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("workspace");
-        ui.add_space(2.0);
         let mut action = None;
+        ui.interact(
+            Rect::from_min_size(ui.cursor().min, Vec2::ZERO),
+            Self::focus_id(),
+            Sense::focusable_noninteractive(),
+        );
+        if ui.memory(|memory| memory.has_focus(Self::focus_id())) {
+            ui.memory_mut(|memory| memory.set_focus_lock_filter(
+                Self::focus_id(),
+                egui::EventFilter { vertical_arrows: true, ..Default::default() },
+            ));
+        }
+        ui.horizontal(|ui| {
+            ui.add_space(gutter);
+            let response = ui.add(
+                egui::Label::new(egui::RichText::new(root_name).strong().color(palette.fg))
+                    .sense(Sense::click()),
+            );
+            if plugins.iter().any(|plugin| plugin.manifest.commands.iter().any(|command| command.folder_context)) {
+                response.context_menu(|ui| {
+                    plugin_folder_menu(ui, plugins, &root, &mut action);
+                });
+            }
+        });
+        ui.add_space(2.0);
         let hidden = self.show_hidden;
         self.ensure_loaded(&root, hidden);
         let entries = self.children.get(&root).cloned().unwrap_or_default();
@@ -207,10 +307,47 @@ impl Explorer {
                 lang,
                 show_hidden,
                 active_path,
+                plugins,
                 &mut action,
             );
             if action.is_some() {
                 break;
+            }
+        }
+        if action.is_none() && keyboard_enabled && ui.ctx().input(|i| i.focused) {
+            let visible = self.visible_paths();
+            if let Some(index) = self.selected.as_ref().and_then(|selected| {
+                ui.ctx().memory(|memory| memory.has_focus(Self::focus_id()))
+                    .then(|| visible.iter().position(|path| path == selected))
+                    .flatten()
+            }) {
+                let modifiers = ui.input(|input| input.modifiers);
+                if !modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd {
+                    let down = ui.input_mut(|input| input.consume_key(modifiers, egui::Key::ArrowDown));
+                    let up = ui.input_mut(|input| input.consume_key(modifiers, egui::Key::ArrowUp));
+                    if down || up {
+                        let next = if down {
+                            (index + 1).min(visible.len() - 1)
+                        } else {
+                            index.saturating_sub(1)
+                        };
+                        let target = visible[next].clone();
+                        if modifiers.shift {
+                            self.select_range(&target, &visible);
+                        } else {
+                            self.select_one(target.clone());
+                        }
+                        self.scroll_to = Some(target.clone());
+                        ui.ctx().request_repaint();
+                    } else if !modifiers.shift
+                        && ui.input_mut(|input| input.consume_key(modifiers, egui::Key::Delete))
+                    {
+                        let paths = self.selected_visible();
+                        if !paths.is_empty() {
+                            action = Some(ExplorerAction::Delete(paths));
+                        }
+                    }
+                }
             }
         }
         action
@@ -229,6 +366,7 @@ impl Explorer {
         lang: Lang,
         show_hidden: bool,
         active_path: Option<&Path>,
+        plugins: &[InstalledPlugin],
         action: &mut Option<ExplorerAction>,
     ) {
         if entry.hidden && !show_hidden {
@@ -236,25 +374,39 @@ impl Explorer {
         }
         let width = ui.available_width().max(80.0);
         let height = 21.0;
-        let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+        let response = ui.interact(
+            rect,
+            egui::Id::new(("kodemo-explorer-entry", &entry.path)),
+            Sense::CLICK,
+        );
+        if response.is_pointer_button_down_on()
+            && !ui.memory(|memory| memory.has_focus(Self::focus_id()))
+        {
+            ui.memory_mut(|memory| memory.request_focus(Self::focus_id()));
+        }
+        if self.scroll_to.as_deref() == Some(entry.path.as_path()) {
+            response.scroll_to_me(None);
+            self.scroll_to = None;
+        }
         let is_active = active_path == Some(entry.path.as_path());
-        let is_selected = self.selected.as_deref() == Some(entry.path.as_path());
+        let is_selected = self.selected_paths.contains(&entry.path);
         let hovered = response.hovered();
-        if is_active || is_selected {
+        if is_selected {
             ui.painter().rect_filled(
                 rect,
                 3.0,
                 alpha(palette.accent, if is_active { 52 } else { 32 }),
             );
-            if is_active {
-                ui.painter().rect_filled(
-                    Rect::from_min_size(rect.min, Vec2::new(2.0, rect.height())),
-                    0.0,
-                    palette.accent,
-                );
-            }
         } else if hovered {
             ui.painter().rect_filled(rect, 3.0, palette.hover);
+        }
+        if is_active {
+            ui.painter().rect_filled(
+                Rect::from_min_size(rect.min, Vec2::new(2.0, rect.height())),
+                0.0,
+                palette.accent,
+            );
         }
 
         let base_x = rect.left() + gutter.max(4.0) + depth as f32 * indent;
@@ -371,8 +523,21 @@ impl Explorer {
         }
 
         if response.clicked() {
-            self.selected = Some(entry.path.clone());
-            if entry.is_dir {
+            if !ui.memory(|memory| memory.has_focus(Self::focus_id())) {
+                ui.memory_mut(|memory| memory.request_focus(Self::focus_id()));
+            }
+            let modifiers = ui.input(|input| input.modifiers);
+            if modifiers.shift {
+                let visible = self.visible_paths();
+                self.select_range(&entry.path, &visible);
+            } else if modifiers.command || modifiers.ctrl {
+                if !self.selected_paths.remove(&entry.path) {
+                    self.selected_paths.insert(entry.path.clone());
+                }
+                self.selected = Some(entry.path.clone());
+                self.selection_anchor = Some(entry.path.clone());
+            } else if entry.is_dir {
+                self.select_one(entry.path.clone());
                 if self.expanded.contains(&entry.path) {
                     self.expanded.remove(&entry.path);
                 } else {
@@ -381,13 +546,28 @@ impl Explorer {
                     self.ensure_loaded(&entry.path, hidden);
                 }
             } else {
+                self.select_one(entry.path.clone());
                 *action = Some(ExplorerAction::OpenFile(entry.path.clone()));
             }
         }
 
         let path = entry.path.clone();
+        if response.secondary_clicked() {
+            if !ui.memory(|memory| memory.has_focus(Self::focus_id())) {
+                ui.memory_mut(|memory| memory.request_focus(Self::focus_id()));
+            }
+            if !self.selected_paths.contains(&path) {
+                self.select_one(path.clone());
+            } else {
+                self.selected = Some(path.clone());
+            }
+        }
         response.context_menu(|ui| {
             ui.set_min_width(190.0);
+            if entry.is_dir && plugins.iter().any(|plugin| plugin.manifest.commands.iter().any(|command| command.folder_context)) {
+                plugin_folder_menu(ui, plugins, &path, action);
+                ui.separator();
+            }
             if ui
                 .button(if lang.is_pt() { "Novo arquivo…" } else { "New File…" })
                 .clicked()
@@ -426,7 +606,7 @@ impl Explorer {
                 .button(if lang.is_pt() { "Excluir" } else { "Delete" })
                 .clicked()
             {
-                *action = Some(ExplorerAction::Delete(path.clone()));
+                *action = Some(ExplorerAction::Delete(self.selected_visible()));
                 ui.close_menu();
             }
             if ui
@@ -485,6 +665,7 @@ impl Explorer {
                     lang,
                     show_hidden,
                     active_path,
+                    plugins,
                     action,
                 );
                 if action.is_some() {
@@ -494,6 +675,26 @@ impl Explorer {
         }
 
         let _ = root_name;
+    }
+}
+
+fn plugin_folder_menu(
+    ui: &mut Ui,
+    plugins: &[InstalledPlugin],
+    folder: &Path,
+    action: &mut Option<ExplorerAction>,
+) {
+    for plugin in plugins {
+        for command in plugin.manifest.commands.iter().filter(|command| command.folder_context) {
+            if ui.button(&command.title).clicked() {
+                *action = Some(ExplorerAction::RunPlugin {
+                    script: plugin.root.join(&command.script),
+                    args: command.args.clone(),
+                    folder: folder.to_path_buf(),
+                });
+                ui.close_menu();
+            }
+        }
     }
 }
 
@@ -600,5 +801,147 @@ pub fn file_color(path: &Path, palette: &ThemePalette) -> Color32 {
             Color32::from_rgb(137, 220, 137)
         }
         _ => palette.fg_muted,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Explorer, ExplorerAction};
+    use crate::app::poll_terminal_and_refresh;
+    use crate::settings::Lang;
+    use crate::terminal::Terminal;
+    use crate::theme;
+    use eframe::egui::{self, Event, Key, Modifiers, PointerButton};
+    use std::fs;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn keyboard_range_and_delete_require_explorer_focus() {
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("kodemo-selection-{}-{unique}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        for name in ["a.rs", "b.rs", "c.rs"] {
+            fs::write(root.join(name), "").unwrap();
+        }
+        let mut explorer = Explorer::default();
+        explorer.set_root(Some(root.clone()));
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx, 13.0, 13.0);
+        let palette = theme::builtin("Kodemo Dark").unwrap();
+        let mut input_text = String::new();
+        let other_id = egui::Id::new("other-input");
+        let mut frame = |explorer: &mut Explorer, events: Vec<Event>, modifiers: Modifiers, enabled: bool| {
+            let mut action = None;
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 400.0))),
+                events,
+                modifiers,
+                ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    action = explorer.show(ui, &palette, Lang::En, false, None, 4.0, &[], enabled);
+                    ui.add(egui::TextEdit::singleline(&mut input_text).id(other_id));
+                });
+            });
+            action
+        };
+        frame(&mut explorer, vec![], Modifiers::NONE, true);
+        let first = root.join("a.rs");
+        let pos = ctx.read_response(egui::Id::new(("kodemo-explorer-entry", &first))).unwrap().rect.center();
+        let pointer = |pressed| Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        frame(&mut explorer, vec![Event::PointerMoved(pos), pointer(true)], Modifiers::NONE, true);
+        assert!(matches!(frame(&mut explorer, vec![pointer(false)], Modifiers::NONE, true),
+            Some(ExplorerAction::OpenFile(path)) if path == first));
+        let key = |key, modifiers| Event::Key {
+            key, physical_key: None, pressed: true, repeat: false, modifiers,
+        };
+        frame(&mut explorer, vec![key(Key::ArrowDown, Modifiers::SHIFT)], Modifiers::SHIFT, true);
+        frame(&mut explorer, vec![key(Key::ArrowDown, Modifiers::SHIFT)], Modifiers::SHIFT, true);
+        assert_eq!(explorer.selected_visible(), vec![root.join("a.rs"), root.join("b.rs"), root.join("c.rs")]);
+        frame(&mut explorer, vec![key(Key::ArrowUp, Modifiers::SHIFT)], Modifiers::SHIFT, true);
+        assert_eq!(explorer.selected_visible(), vec![root.join("a.rs"), root.join("b.rs")]);
+        assert!(matches!(frame(&mut explorer, vec![key(Key::Delete, Modifiers::NONE)], Modifiers::NONE, true),
+            Some(ExplorerAction::Delete(paths)) if paths == vec![root.join("a.rs"), root.join("b.rs")]));
+        assert!(root.join("a.rs").exists());
+        ctx.memory_mut(|memory| memory.request_focus(other_id));
+        assert!(frame(&mut explorer, vec![key(Key::Delete, Modifiers::NONE)], Modifiers::NONE, true).is_none());
+        ctx.memory_mut(|memory| memory.request_focus(Explorer::focus_id()));
+        assert!(frame(&mut explorer, vec![key(Key::Delete, Modifiers::NONE)], Modifiers::NONE, false).is_none());
+        let third = root.join("c.rs");
+        let third_pos = ctx.read_response(egui::Id::new(("kodemo-explorer-entry", &third))).unwrap().rect.center();
+        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        let ctrl_button = |pressed| Event::PointerButton {
+            pos: third_pos, button: PointerButton::Primary, pressed, modifiers: ctrl,
+        };
+        frame(&mut explorer, vec![Event::PointerMoved(third_pos), ctrl_button(true)], ctrl, true);
+        assert!(frame(&mut explorer, vec![ctrl_button(false)], ctrl, true).is_none());
+        assert_eq!(explorer.selected_visible(), vec![root.join("a.rs"), root.join("b.rs"), third.clone()]);
+        frame(&mut explorer, vec![ctrl_button(true)], ctrl, true);
+        frame(&mut explorer, vec![ctrl_button(false)], ctrl, true);
+        assert_eq!(explorer.selected_visible(), vec![root.join("a.rs"), root.join("b.rs")]);
+        let shift_button = |pressed| Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::SHIFT,
+        };
+        frame(&mut explorer, vec![Event::PointerMoved(pos), shift_button(true)], Modifiers::SHIFT, true);
+        frame(&mut explorer, vec![shift_button(false)], Modifiers::SHIFT, true);
+        assert_eq!(explorer.selected_visible(), vec![root.join("a.rs"), root.join("b.rs"), third]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn range_selection_follows_expanded_visible_rows() {
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("kodemo-tree-{}-{unique}", std::process::id()));
+        let dir = root.join("folder");
+        let child = dir.join("child.rs");
+        let last = root.join("last.rs");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&child, "").unwrap();
+        fs::write(dir.join(".hidden"), "").unwrap();
+        fs::write(&last, "").unwrap();
+        let mut explorer = Explorer::default();
+        explorer.set_root(Some(root.clone()));
+        assert_eq!(explorer.visible_paths(), vec![dir.clone(), last.clone()]);
+        explorer.expanded.insert(dir.clone());
+        explorer.ensure_loaded(&dir, false);
+        let visible = explorer.visible_paths();
+        assert_eq!(visible, vec![dir.clone(), child.clone(), last.clone()]);
+        explorer.select_one(dir.clone());
+        explorer.select_range(&last, &visible);
+        assert_eq!(explorer.selected_paths.len(), 3);
+        explorer.select_range(&child, &visible);
+        assert_eq!(explorer.selected_paths, [dir, child].into_iter().collect());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn terminal_completion_refreshes_workspace_even_on_failure() {
+        for exit_code in [0, 1] {
+            let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+            let root = std::env::temp_dir().join(format!(
+                "kodemo-terminal-refresh-{}-{unique}",
+                std::process::id()
+            ));
+            fs::create_dir(&root).unwrap();
+            let mut explorer = Explorer::default();
+            explorer.set_root(Some(root.clone()));
+            let mut terminal = Terminal::new(root.clone());
+            let mut file_cache = Some((root.clone(), Vec::new()));
+
+            terminal.run_command(format!("printf generated > Cargo.toml; exit {exit_code}"));
+            assert!(terminal.running);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while terminal.running && Instant::now() < deadline {
+                poll_terminal_and_refresh(&mut terminal, &mut explorer, &mut file_cache);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            assert!(!terminal.running, "terminal command did not finish");
+            assert!(file_cache.is_none());
+            assert!(explorer.children[&root].iter().any(|entry| entry.name == "Cargo.toml"));
+            fs::remove_dir_all(&root).unwrap();
+        }
     }
 }

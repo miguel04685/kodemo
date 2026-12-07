@@ -1510,7 +1510,7 @@ pub fn apply_style(ctx: &egui::Context, settings: &Settings, p: &ThemePalette) {
     v.selection.bg_fill = p.selection;
     v.selection.stroke = Stroke::new(1.0_f32, p.fg);
     v.text_cursor.stroke = Stroke::new(1.6_f32, p.accent);
-    v.text_cursor.preview = true;
+    v.text_cursor.preview = false;
     v.text_cursor.blink = true;
     v.button_frame = true;
     v.interact_cursor = Some(egui::CursorIcon::PointingHand);

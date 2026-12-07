@@ -11,6 +11,7 @@ use crate::native_picker::{NativePickMode, NativePicker};
 use crate::php_server::{PhpServer, PhpStage, PhpStatus};
 use crate::preview::{self, HoverPreview};
 use crate::preview_server::PreviewServer;
+use crate::plugins::{self, InstalledPlugin};
 use crate::run::{self, RunAction};
 use crate::settings::{format_relative, home_dir, EnergyBackup, Lang, Settings};
 use crate::syntax::{self, Language};
@@ -32,6 +33,40 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
+
+fn deletion_roots(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    paths.sort();
+    paths.dedup();
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for path in paths {
+        if !roots.iter().any(|parent| {
+            path.starts_with(parent)
+                && fs::symlink_metadata(parent).is_ok_and(|metadata| metadata.is_dir())
+        }) {
+            roots.push(path);
+        }
+    }
+    roots
+}
+
+fn delete_confirmed_paths(paths: &[PathBuf]) -> (Vec<PathBuf>, Vec<String>) {
+    let mut deleted = Vec::new();
+    let mut errors = Vec::new();
+    for path in paths {
+        let result = fs::symlink_metadata(path).and_then(|metadata| {
+            if metadata.is_dir() {
+                fs::remove_dir_all(path)
+            } else {
+                fs::remove_file(path)
+            }
+        });
+        match result {
+            Ok(()) => deleted.push(path.clone()),
+            Err(err) => errors.push(format!("{}: {err}", path.display())),
+        }
+    }
+    (deleted, errors)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Activity {
@@ -123,6 +158,7 @@ enum Command {
     RevealActive,
     OpenRecentFile(String),
     OpenRecentFolder(String),
+    RunPlugin(PathBuf, Vec<String>, Option<PathBuf>),
     ForgetRecent(String, bool),
     ClearRecent,
     SetActivity(Activity),
@@ -179,8 +215,10 @@ struct CompletionState {
     text_hash: u64,
     items: Vec<assist::CompletionItem>,
     selected: usize,
+    scroll_to_selected: bool,
     anchor: Option<Pos2>,
     bounds: egui::Rect,
+    popup_rect: Option<egui::Rect>,
     suppress: Option<(u64, u64, usize)>,
 }
 
@@ -194,8 +232,10 @@ impl Default for CompletionState {
             text_hash: 0,
             items: Vec::new(),
             selected: 0,
+            scroll_to_selected: false,
             anchor: None,
             bounds: egui::Rect::NOTHING,
+            popup_rect: None,
             suppress: None,
         }
     }
@@ -207,7 +247,106 @@ impl CompletionState {
         self.items.clear();
         self.prefix.clear();
         self.anchor = None;
+        self.popup_rect = None;
     }
+
+    fn dismiss(&mut self, cursor: usize) {
+        self.suppress = Some((self.doc_id, self.text_hash, cursor));
+        self.close();
+    }
+
+    fn is_suppressed(&mut self, doc_id: u64, text_hash: u64, cursor: usize) -> bool {
+        if self.suppress == Some((doc_id, text_hash, cursor)) {
+            return true;
+        }
+        self.suppress = None;
+        false
+    }
+
+    fn matching_ghost<'a>(
+        &self,
+        suggestion: Option<&'a crate::ai::Suggestion>,
+        doc_id: u64,
+        cursor: usize,
+    ) -> Option<&'a crate::ai::Suggestion> {
+        suggestion.filter(|ghost| {
+            self.open && self.doc_id == doc_id && ghost.start == cursor && !ghost.text.is_empty()
+        })
+    }
+
+    fn pointer_interacting(&self, ctx: &egui::Context) -> bool {
+        self.open && self.popup_rect.is_some_and(|rect| {
+            ctx.input(|input| {
+                (input.pointer.any_down() || input.pointer.any_released())
+                    && input.pointer.interact_pos().is_some_and(|pos| rect.contains(pos))
+            })
+        })
+    }
+
+    fn keep_editor_focus(&self, ctx: &egui::Context, editor: Id, focused: bool) -> bool {
+        if focused {
+            return true;
+        }
+        if self.pointer_interacting(ctx) {
+            ctx.memory_mut(|memory| memory.request_focus(editor));
+            return true;
+        }
+        false
+    }
+
+    fn handle_keys(&mut self, ctx: &egui::Context, cursor: usize, has_ghost: bool) -> CompletionKey {
+        if !self.open {
+            return CompletionKey::None;
+        }
+        let count = self.items.len() + usize::from(has_ghost);
+        self.selected = self.selected.min(count.saturating_sub(1));
+        if has_ghost && ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::Enter)) {
+            return CompletionKey::AcceptGhost;
+        }
+        if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.dismiss(cursor);
+            return CompletionKey::Handled;
+        }
+        if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+            if count > 0 {
+                self.selected = (self.selected + 1).min(count - 1);
+                self.scroll_to_selected = true;
+            }
+            ctx.request_repaint();
+            return CompletionKey::Handled;
+        }
+        if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+            self.selected = self.selected.saturating_sub(1);
+            self.scroll_to_selected = true;
+            ctx.request_repaint();
+            return CompletionKey::Handled;
+        }
+        if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Tab)) {
+            return self.selection_action(self.selected, has_ghost);
+        }
+        if ctx.input(|input| input.key_pressed(Key::Enter)) {
+            self.close();
+        }
+        CompletionKey::None
+    }
+
+    fn selection_action(&self, index: usize, has_ghost: bool) -> CompletionKey {
+        if index < self.items.len() {
+            CompletionKey::Accept(index)
+        } else if has_ghost && index == self.items.len() {
+            CompletionKey::AcceptGhost
+        } else {
+            CompletionKey::None
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CompletionKey {
+    None,
+    Handled,
+    Accept(usize),
+    AcceptGhost,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -306,7 +445,7 @@ struct PromptDialog {
 #[derive(Clone, Debug)]
 enum ConfirmKind {
     CloseTab(usize),
-    Delete(PathBuf),
+    Delete(Vec<PathBuf>),
     CloseApp,
     CloseProject,
 }
@@ -394,6 +533,7 @@ pub struct KodemoApp {
     search: SearchState,
     git: GitState,
     terminal: Terminal,
+    plugins: Vec<InstalledPlugin>,
     problems: Vec<CodeProblem>,
     output: Vec<String>,
     status: Option<StatusMessage>,
@@ -486,6 +626,20 @@ pub struct KodemoApp {
     last_trim: Instant,
 }
 
+pub(crate) fn poll_terminal_and_refresh(
+    terminal: &mut Terminal,
+    explorer: &mut Explorer,
+    file_cache: &mut Option<(PathBuf, Vec<PathBuf>)>,
+) -> bool {
+    let was_running = terminal.running;
+    let changed = terminal.poll();
+    if was_running && !terminal.running {
+        explorer.refresh();
+        *file_cache = None;
+    }
+    changed
+}
+
 impl KodemoApp {
     pub fn new(cc: &eframe::CreationContext<'_>, settings: Settings, software: bool) -> Self {
         let ctx = &cc.egui_ctx;
@@ -523,6 +677,7 @@ impl KodemoApp {
         let preview_auto_start = settings.preview_auto_start;
         let ai = AiEngine::new(&settings);
         let terminal = Terminal::new(workspace.clone().unwrap_or_else(home_dir));
+        let plugins = plugins::load_plugins(workspace.as_deref());
         let has_workspace = workspace.is_some();
         let mut app = Self {
             palette,
@@ -553,6 +708,7 @@ impl KodemoApp {
             search: SearchState::default(),
             git: GitState::default(),
             terminal,
+            plugins,
             problems: Vec::new(),
             output: Vec::new(),
             status: None,
@@ -963,7 +1119,7 @@ impl KodemoApp {
                 }
                 self.docs.push(doc);
                 self.active = self.docs.len() - 1;
-                self.explorer.selected = Some(path.clone());
+                self.explorer.select_one(path.clone());
                 if record_recent {
                     self.settings.push_recent_file(&path);
                     self.settings_dirty = true;
@@ -1127,6 +1283,7 @@ impl KodemoApp {
     fn close_project(&mut self) {
         self.close_all_docs();
         self.explorer.set_root(None);
+        self.plugins = plugins::load_plugins(None);
         self.settings.last_workspace = None;
         self.settings_dirty = true;
         self.terminal.set_cwd(home_dir());
@@ -1278,7 +1435,7 @@ impl KodemoApp {
                 self.settings.push_recent_file(&path);
                 self.settings_dirty = true;
                 self.explorer.refresh();
-                self.explorer.selected = Some(path.clone());
+                self.explorer.select_one(path.clone());
                 self.invalidate_editor();
                 self.sync_preview_target(true);
                 self.log(format!("Saved as {}", path.display()));
@@ -1303,6 +1460,7 @@ impl KodemoApp {
             return;
         }
         self.explorer.set_root(Some(path.clone()));
+        self.plugins = plugins::load_plugins(Some(&path));
         self.explorer.set_show_hidden(self.settings.show_hidden);
         self.show_sidebar = true;
         self.terminal.set_cwd(path.clone());
@@ -1600,8 +1758,6 @@ impl KodemoApp {
                 self.ghost_shown_at = None;
                 self.ghost_controls_rect = None;
                 self.schedule_ai();
-            } else {
-                self.completion.close();
             }
         }
     }
@@ -1943,6 +2099,28 @@ impl KodemoApp {
         }
     }
 
+    fn run_plugin(&mut self, script: &Path, args: &[String], folder: Option<PathBuf>) {
+        let Some(workspace) = self.workspace() else {
+            self.set_status(
+                t(self.lang(), "Open a workspace before running a plugin.", "Abra uma pasta antes de executar um plugin."),
+                StatusKind::Warning,
+            );
+            return;
+        };
+        let folder = folder.unwrap_or(workspace);
+        if !folder.is_dir() {
+            self.set_status(format!("Plugin folder not found: {}", folder.display()), StatusKind::Error);
+            return;
+        }
+        if !script.is_file() {
+            self.set_status(format!("Plugin script not found: {}", script.display()), StatusKind::Error);
+            return;
+        }
+        self.show_panel = true;
+        self.panel_tab = PanelTab::Terminal;
+        self.terminal.run_script(script, args, &folder);
+    }
+
     fn handle_explorer_action(&mut self, action: ExplorerAction) {
         match action {
             ExplorerAction::OpenFile(path) => self.open_path(path, None, true),
@@ -1981,14 +2159,31 @@ impl KodemoApp {
                     just_opened: true,
                 });
             }
-            ExplorerAction::Delete(path) => {
+            ExplorerAction::Delete(paths) => {
+                let paths = deletion_roots(paths);
+                if paths.is_empty() {
+                    return;
+                }
+                let has_unsaved = self.docs.iter().any(|doc| {
+                    doc.modified() && doc.path.as_ref().is_some_and(|doc_path| {
+                        paths.iter().any(|path| doc_path.starts_with(path))
+                    })
+                });
+                let warning = if has_unsaved {
+                    t(self.lang(),
+                        "\nUnsaved changes in affected files will also be lost.",
+                        "\nAs alterações não salvas nos arquivos afetados também serão perdidas.")
+                } else {
+                    ""
+                };
                 self.confirm = Some(ConfirmDialog {
-                    kind: ConfirmKind::Delete(path.clone()),
-                    message: format!(
-                        "{} “{}”?",
-                        t(self.lang(), "Delete", "Excluir"),
-                        path.file_name().and_then(|n| n.to_str()).unwrap_or("")
-                    ),
+                    kind: ConfirmKind::Delete(paths.clone()),
+                    message: format!("{}{}\n\n{}",
+                        t(self.lang(),
+                            "These items and all contents of selected folders will be permanently deleted:",
+                            "Estes itens e todo o conteúdo das pastas selecionadas serão excluídos permanentemente:"),
+                        warning,
+                        paths.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join("\n")),
                 });
                 self.show_panel = true;
             }
@@ -2007,6 +2202,9 @@ impl KodemoApp {
                 self.set_status(t(self.lang(), "Explorer refreshed", "Explorador atualizado"), StatusKind::Info);
             }
             ExplorerAction::OpenFolder => self.open_native_picker(PickerMode::OpenFolder),
+            ExplorerAction::RunPlugin { script, args, folder } => {
+                self.run_plugin(&script, &args, Some(folder));
+            }
         }
     }
 
@@ -2453,6 +2651,7 @@ impl KodemoApp {
                 }
             }
             Command::RunProject => self.run_project(),
+            Command::RunPlugin(script, args, folder) => self.run_plugin(&script, &args, folder),
             Command::CompileProject => self.compile_project(),
             Command::DebugWithAi => self.review_code(),
             Command::OpenInBrowser => {
@@ -2706,7 +2905,7 @@ impl KodemoApp {
             last_edit: Instant::now(),
         });
         self.active = self.docs.len() - 1;
-        self.explorer.selected = Some(path);
+        self.explorer.select_one(path);
         self.invalidate_editor();
         self.invalidate_ai();
         self.set_status(
@@ -2880,7 +3079,7 @@ impl KodemoApp {
                     last_edit: Instant::now(),
                 });
                 self.active = self.docs.len() - 1;
-                self.explorer.selected = Some(path);
+                self.explorer.select_one(path);
                 self.invalidate_editor();
                 self.invalidate_ai();
                 self.set_status(
@@ -2959,7 +3158,7 @@ impl KodemoApp {
                             self.set_workspace(new.clone(), true);
                         } else {
                             self.explorer.refresh_dir(parent);
-                            self.explorer.selected = Some(new);
+                            self.explorer.select_one(new);
                         }
                         self.invalidate_editor();
                         self.sync_preview_target(true);
@@ -2992,42 +3191,31 @@ impl KodemoApp {
     fn confirm_action(&mut self, kind: ConfirmKind, ctx: &egui::Context) {
         match kind {
             ConfirmKind::CloseTab(index) => self.close_doc(index),
-            ConfirmKind::Delete(path) => {
-                let result = if path.is_dir() {
-                    fs::remove_dir_all(&path)
+            ConfirmKind::Delete(paths) => {
+                let active_id = self.docs.get(self.active).map(|doc| doc.id);
+                let (deleted, errors) = delete_confirmed_paths(&paths);
+                for path in &deleted {
+                    self.docs.retain(|doc| doc.path.as_ref().is_none_or(|p| !p.starts_with(path)));
+                    self.explorer.remove_deleted(path);
+                }
+                for path in &paths {
+                    if let Some(parent) = path.parent() {
+                        self.explorer.refresh_dir(parent);
+                    }
+                }
+                if !deleted.is_empty() {
+                    self.active = active_id.and_then(|id| self.docs.iter().position(|doc| doc.id == id))
+                        .unwrap_or_else(|| self.active.min(self.docs.len().saturating_sub(1)));
+                    self.sync_preview_target(true);
+                }
+                self.file_cache = None;
+                self.invalidate_editor();
+                if errors.is_empty() {
+                    self.set_status(t(self.lang(), "Deleted", "Excluído"), StatusKind::Success);
                 } else {
-                    fs::remove_file(&path)
-                };
-                match result {
-                    Ok(()) => {
-                        let mut index = 0;
-                        while index < self.docs.len() {
-                            let remove = self.docs[index]
-                                .path
-                                .as_ref()
-                                .map(|p| p == &path || p.starts_with(&path))
-                                .unwrap_or(false);
-                            if remove {
-                                self.docs.remove(index);
-                            } else {
-                                index += 1;
-                            }
-                        }
-                        if self.active >= self.docs.len() {
-                            self.active = self.docs.len().saturating_sub(1);
-                        }
-                        if let Some(parent) = path.parent() {
-                            self.explorer.refresh_dir(parent);
-                        }
-                        self.set_status(
-                            t(self.lang(), "Deleted", "Excluído"),
-                            StatusKind::Success,
-                        );
-                        self.invalidate_editor();
-                    }
-                    Err(err) => {
-                        self.set_status(format!("{err}"), StatusKind::Error);
-                    }
+                    let message = errors.join("\n");
+                    self.log(message.clone());
+                    self.set_status(message, StatusKind::Error);
                 }
             }
             ConfirmKind::CloseProject => self.close_project(),
@@ -3104,7 +3292,7 @@ impl eframe::App for KodemoApp {
         self.tick_ai(ctx);
         self.tick_search();
         self.poll_native_picker(ctx);
-        if self.terminal.poll() {
+        if poll_terminal_and_refresh(&mut self.terminal, &mut self.explorer, &mut self.file_cache) {
             self.refresh_problems();
             self.detect_missing_tool();
         }
@@ -3259,7 +3447,7 @@ impl eframe::App for KodemoApp {
             ctx.request_repaint_after(wait.max(Duration::from_millis(50)));
         }
 
-        if self.ai.status.is_busy() || self.search.searching {
+        if self.ai.status.is_busy() || self.search.searching || self.terminal.running {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
         if let Some(due) = self.ai_due {
@@ -3322,38 +3510,28 @@ impl KodemoApp {
         {
             return;
         }
-        if self.completion.open {
-            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-                self.completion.close();
-                return;
-            }
-            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
-                if !self.completion.items.is_empty() {
-                    self.completion.selected =
-                        (self.completion.selected + 1).min(self.completion.items.len() - 1);
-                }
-                ctx.request_repaint();
-                return;
-            }
-            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
-                self.completion.selected = self.completion.selected.saturating_sub(1);
-                ctx.request_repaint();
-                return;
-            }
-            if self.ai.suggestion.is_none()
-                && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab))
-            {
-                self.accept_completion(self.completion.selected);
-                return;
-            }
-            // Enter belongs to the editor: it must always insert a line break.
-            // The popup is dismissed without consuming the key, so a completion
-            // can never make the editor look like it ignored Enter.
-            if ctx.input(|i| i.key_pressed(Key::Enter)) {
-                self.completion.close();
-            }
+        let active_editor = self.active_doc().map(|doc| editor_id(doc.id));
+        if self.completion.open && ctx.memory(|memory| memory.focused()) != active_editor {
+            self.completion.close();
         }
-        if self.ai.suggestion.is_some() {
+        let cursor = self.active_doc().map_or(0, |doc| doc.cursor_char);
+        let has_ghost = self.active_doc().is_some_and(|doc| {
+            self.completion.matching_ghost(self.ai.suggestion.as_ref(), doc.id, cursor).is_some()
+        });
+        match self.completion.handle_keys(ctx, cursor, has_ghost) {
+            CompletionKey::Handled => return,
+            CompletionKey::Accept(index) => {
+                self.accept_completion(index);
+                return;
+            }
+            CompletionKey::AcceptGhost => {
+                self.completion.close();
+                self.accept_ghost();
+                return;
+            }
+            CompletionKey::None => {}
+        }
+        if self.ai.suggestion.is_some() && !self.completion.open {
             let editor_id = self.docs.get(self.active).map(|doc| editor_id(doc.id));
             let focused = ctx.memory(|m| m.focused());
             if editor_id == focused
@@ -3435,9 +3613,14 @@ impl KodemoApp {
         let tiny = window_width < 1000.0;
         // Below this the menu labels plus the right-hand controls no longer
         // share the bar cleanly, so the menus collapse into one button.
-        let mini = window_width < 1000.0;
+        let plugin_menu_width: f32 = self.plugins.iter()
+            .filter_map(|plugin| plugin.manifest.menu_title.as_ref())
+            .map(|title| title.chars().count() as f32 * 8.0 + 20.0)
+            .sum();
+        let mini = window_width < 1000.0 + plugin_menu_width;
         let recent_files = self.settings.recent_files.clone();
         let recent_folders = self.settings.recent_folders.clone();
+        let plugins = self.plugins.clone();
         let theme_current = self.settings.theme.clone();
         let mut command: Option<Command> = None;
         let mut open_quick_files = false;
@@ -3569,6 +3752,44 @@ impl KodemoApp {
                         menu_item(ui, t(lang, "Reset Zoom", "Redefinir zoom"), "Ctrl+0", Command::ZoomReset, command);
                         menu_item(ui, t(lang, "Full Screen", "Tela cheia"), "F11", Command::ToggleFullscreen, command);
                     });
+
+                    for plugin in &plugins {
+                        if let Some(title) = &plugin.manifest.menu_title {
+                            ui.menu_button(title, |ui| {
+                                ui.set_min_width(240.0);
+                                for item in plugin.manifest.commands.iter().filter(|item| item.group.is_none()) {
+                                    if ui.button(&item.title).clicked() {
+                                        *command = Some(Command::RunPlugin(
+                                            plugin.root.join(&item.script),
+                                            item.args.clone(),
+                                            None,
+                                        ));
+                                        ui.close_menu();
+                                    }
+                                }
+                                for (index, item) in plugin.manifest.commands.iter().enumerate() {
+                                    let Some(group) = &item.group else { continue };
+                                    if plugin.manifest.commands[..index].iter().any(|previous| previous.group.as_ref() == Some(group)) {
+                                        continue;
+                                    }
+                                    ui.menu_button(group, |ui| {
+                                        egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+                                            for item in plugin.manifest.commands.iter().filter(|item| item.group.as_ref() == Some(group)) {
+                                                if ui.button(&item.title).clicked() {
+                                                    *command = Some(Command::RunPlugin(
+                                                        plugin.root.join(&item.script),
+                                                        item.args.clone(),
+                                                        None,
+                                                    ));
+                                                    ui.close_menu();
+                                                }
+                                            }
+                                        });
+                                    });
+                                }
+                            });
+                        }
+                    }
 
                     ui.menu_button(t(lang, "Run", "Executar"), |ui| {
                         ui.set_min_width(240.0);
@@ -4279,6 +4500,12 @@ impl KodemoApp {
         let show_hidden = self.settings.show_hidden;
         let active = self.active_path();
         let pad = sidebar_pad(ui);
+        let keyboard_enabled = self.show_sidebar
+            && !self.overlay_open(ui.ctx())
+            && !self.design_open
+            && self.missing_tool.is_none()
+            && (self.update_dismissed || self.update_available.is_none())
+            && ui.memory(|memory| memory.top_modal_layer().is_none());
         let mut action = None;
         let scroll_height = (ui.available_height() - 30.0).max(60.0);
         ScrollArea::vertical()
@@ -4294,6 +4521,8 @@ impl KodemoApp {
                     show_hidden,
                     active.as_deref(),
                     pad,
+                    &self.plugins,
+                    keyboard_enabled,
                 );
                 ui.add_space(10.0);
             });
@@ -4690,6 +4919,77 @@ impl KodemoApp {
                                 });
                             });
                         });
+                }
+                if !self.plugins.is_empty() {
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(pad);
+                        ui.label(
+                            RichText::new(t(lang, "Plugins", "Plugins"))
+                                .size(10.0)
+                                .color(palette.fg_faint),
+                        );
+                    });
+                    ui.add_space(5.0);
+                    for plugin in self.plugins.clone() {
+                        ui.add_space(4.0);
+                        Frame::NONE
+                            .fill(palette.panel_alt)
+                            .corner_radius(6.0)
+                            .outer_margin(Margin::symmetric(pad as i8, 0))
+                            .inner_margin(Margin::symmetric(10, 9))
+                            .show(ui, |ui| {
+                                ui.horizontal_top(|ui| {
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        Vec2::splat(26.0),
+                                        Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        5.0,
+                                        theme::alpha(palette.accent, 30),
+                                    );
+                                    icons::draw(
+                                        ui.painter(),
+                                        egui::Rect::from_center_size(
+                                            rect.center(),
+                                            Vec2::splat(15.0),
+                                        ),
+                                        Icon::Extensions,
+                                        palette.accent,
+                                        1.2,
+                                    );
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} {}",
+                                                plugin.manifest.name,
+                                                plugin.manifest.version,
+                                            ))
+                                            .size(11.5)
+                                            .strong()
+                                            .color(palette.fg),
+                                        );
+                                        if !plugin.manifest.description.is_empty() {
+                                            ui.label(
+                                                RichText::new(plugin.manifest.description.as_str())
+                                                    .size(10.3)
+                                                    .color(palette.fg_faint),
+                                            );
+                                        }
+                                        ui.label(
+                                            RichText::new(t(
+                                                lang,
+                                                "Plugin · enabled",
+                                                "Plugin · ativo",
+                                            ))
+                                            .size(9.5)
+                                            .color(palette.success),
+                                        );
+                                    });
+                                });
+                            });
+                    }
                 }
                 ui.add_space(10.0);
             });
@@ -6434,7 +6734,20 @@ impl KodemoApp {
                 parts.push(component.as_os_str().to_string_lossy().to_string());
             }
         }
-        let hint = if matches!(
+        let hint = if self.completion.open && self.active_doc().is_some_and(|doc| {
+            self.completion.matching_ghost(self.ai.suggestion.as_ref(), doc.id, doc.cursor_char).is_some()
+        }) {
+            Some(t(lang, "Tab: word · Ctrl+Enter: AI", "Tab: palavra · Ctrl+Enter: IA").to_owned())
+        } else if self.completion.open {
+            Some(
+                t(
+                    lang,
+                    "↑↓ choose · Tab accepts",
+                    "↑↓ escolher · Tab aceita",
+                )
+                .to_owned(),
+            )
+        } else if matches!(
             self.ai.status,
             AiStatus::Thinking | AiStatus::StartingServer | AiStatus::DownloadingModel
         ) {
@@ -6465,15 +6778,6 @@ impl KodemoApp {
             } else {
                 format!("Qwen · {language} · Tab accepts")
             })
-        } else if self.completion.open {
-            Some(
-                t(
-                    lang,
-                    "↑↓ choose · Tab or Enter accepts",
-                    "↑↓ escolher · Tab ou Enter aceita",
-                )
-                .to_owned(),
-            )
         } else {
             None
         };
@@ -6772,9 +7076,7 @@ impl KodemoApp {
                 Vec2::new(editor_width, full.height()),
                 Layout::top_down(Align::Min),
                 |ui| {
-                    ScrollArea::both()
-                        .id_salt(("kodemo-editor-scroll", doc_id))
-                        .auto_shrink([false, false])
+                    editor_scroll_area(doc_id)
                         .show(ui, |ui| {
                             ui.set_min_width(editor_width.max(100.0));
                             ui.add_space(8.0);
@@ -6945,6 +7247,7 @@ impl KodemoApp {
                                 }
                                 if let Some(suggestion) = self.ai.suggestion.clone() {
                                     if suggestion.start == current {
+                                        self.ghost_shown_at.get_or_insert_with(Instant::now);
                                         let cursor =
                                             output.galley.from_ccursor(CCursor::new(current));
                                         let caret = output.galley.pos_from_cursor(&cursor);
@@ -7053,7 +7356,7 @@ impl KodemoApp {
                                         {
                                             ghost_action = Some(true);
                                         }
-                                        if over_ghost || over_controls {
+                                        if !self.completion.open && (over_ghost || over_controls) {
                                             ui.ctx()
                                                 .set_cursor_icon(egui::CursorIcon::PointingHand);
                                             let clip = output.text_clip_rect;
@@ -7519,12 +7822,14 @@ impl KodemoApp {
         focused: bool,
     ) {
         if !self.settings.auto_complete
-            || !focused
             || self.overlay_open(ctx)
-            || self.ai.suggestion.is_some()
             || self.color_pick.is_some()
             || self.design_open
         {
+            self.completion.close();
+            return;
+        }
+        if !self.completion.keep_editor_focus(ctx, editor_id(doc_id), focused) {
             self.completion.close();
             return;
         }
@@ -7540,13 +7845,9 @@ impl KodemoApp {
             (doc.text.clone(), doc.language)
         };
         let text_hash = util::fnv1a(text.as_bytes());
-        if let Some((suppress_doc, suppress_hash, suppress_cursor)) = self.completion.suppress
-        {
-            if suppress_doc == doc_id && suppress_hash == text_hash && suppress_cursor == cursor {
-                self.completion.close();
-                return;
-            }
-            self.completion.suppress = None;
+        if self.completion.is_suppressed(doc_id, text_hash, cursor) {
+            self.completion.close();
+            return;
         }
         let (word, items) = if let Some(snippet) = assist::snippet_at_cursor(&text, cursor) {
             (
@@ -7626,8 +7927,10 @@ impl KodemoApp {
             text_hash,
             items,
             selected,
+            scroll_to_selected: true,
             anchor,
             bounds,
+            popup_rect: None,
             suppress: self.completion.suppress,
         };
         ctx.request_repaint();
@@ -7668,8 +7971,7 @@ impl KodemoApp {
         self.completion.close();
         if let Some(state) = accepted {
             self.completion.suppress = Some(state);
-            self.ai.suggestion = None;
-            self.ai_due = None;
+            self.invalidate_ai();
             self.invalidate_editor();
         }
     }
@@ -7686,7 +7988,22 @@ impl KodemoApp {
         };
         let palette = self.palette.clone();
         let lang = self.lang();
-        let items = self.completion.items.clone();
+        let mut items = self.completion.items.clone();
+        let word_count = items.len();
+        let ghost = self.active_doc().and_then(|doc| {
+            self.completion.matching_ghost(self.ai.suggestion.as_ref(), doc.id, doc.cursor_char)
+        });
+        let has_ghost = ghost.is_some();
+        if let Some(ghost) = ghost {
+            let preview = ghost.text.lines().find(|line| !line.trim().is_empty())
+                .unwrap_or(&ghost.text).trim();
+            items.push(assist::CompletionItem {
+                text: ghost.text.clone(),
+                label: Some(format!("AI: {}", util::trimmed_center(preview, 30))),
+                detail: "AI",
+                keyword: false,
+            });
+        }
         let prefix = self.completion.prefix.clone();
         let selected = self.completion.selected;
         let mut clicked = None;
@@ -7694,7 +8011,9 @@ impl KodemoApp {
         let screen = ctx.screen_rect();
         let width = (self.completion.bounds.width() - 12.0).clamp(238.0, 342.0);
         let row_height = 24.0;
-        let height = items.len() as f32 * row_height + 26.0;
+        let list_height = (items.len() as f32 * (row_height + 1.0))
+            .min((screen.height() - 50.0).max(row_height));
+        let height = list_height + 26.0;
         let x = (anchor.x + 2.0)
             .clamp(screen.left() + 8.0, (screen.right() - width - 8.0).max(screen.left() + 8.0));
         let y = if anchor.y + 4.0 + height <= screen.bottom() - 8.0 {
@@ -7702,7 +8021,7 @@ impl KodemoApp {
         } else {
             (anchor.y - height - 8.0).max(screen.top() + 8.0)
         };
-        egui::Area::new(Id::new("kodemo-completion-popup"))
+        let popup = egui::Area::new(Id::new("kodemo-completion-popup"))
             .order(egui::Order::Foreground)
             .fixed_pos(Pos2::new(x, y))
             .constrain(false)
@@ -7715,88 +8034,104 @@ impl KodemoApp {
                     .show(ui, |ui| {
                         ui.set_width(width - 12.0);
                         ui.spacing_mut().item_spacing.y = 1.0;
-                        for (index, item) in items.iter().enumerate() {
-                            let (rect, response) = ui.allocate_exact_size(
-                                Vec2::new(ui.available_width(), row_height),
-                                Sense::click(),
-                            );
-                            if response.hovered() {
-                                hovered = Some(index);
-                            }
-                            if response.clicked() {
-                                clicked = Some(index);
-                            }
-                            let fill = if index == selected {
-                                theme::alpha(palette.accent, 26)
-                            } else if response.hovered() {
-                                palette.hover
-                            } else {
-                                Color32::TRANSPARENT
-                            };
-                            let painter = ui.painter();
-                            if fill != Color32::TRANSPARENT {
-                                painter.rect_filled(rect, 5.0, fill);
-                            }
-                            let marker = egui::Rect::from_center_size(
-                                Pos2::new(rect.left() + 11.0, rect.center().y),
-                                Vec2::splat(6.0),
-                            );
-                            painter.circle_filled(
-                                marker.center(),
-                                2.6,
-                                if item.keyword { palette.accent } else { palette.fg_faint },
-                            );
-                            let font = FontId::monospace(11.8);
-                            let shown = item.label.as_deref().unwrap_or(&item.text);
-                            let matched_count = prefix
-                                .chars()
-                                .count()
-                                .min(shown.chars().count());
-                            let matched: String =
-                                shown.chars().take(matched_count).collect();
-                            let rest: String = shown.chars().skip(matched_count).collect();
-                            let matched_galley = painter.layout_no_wrap(
-                                matched,
-                                font.clone(),
-                                palette.accent,
-                            );
-                            let rest_galley =
-                                painter.layout_no_wrap(rest, font.clone(), palette.fg);
-                            let text_x = rect.left() + 22.0;
-                            let text_y =
-                                rect.center().y - matched_galley.size().y * 0.5;
-                            painter.galley(
-                                Pos2::new(text_x, text_y),
-                                matched_galley.clone(),
-                                palette.accent,
-                            );
-                            painter.galley(
-                                Pos2::new(text_x + matched_galley.size().x, text_y),
-                                rest_galley,
-                                palette.fg,
-                            );
-                            painter.text(
-                                Pos2::new(rect.right() - 4.0, rect.center().y),
-                                Align2::RIGHT_CENTER,
-                                item.detail,
-                                FontId::proportional(8.8),
-                                palette.fg_faint,
-                            );
-                        }
+                        completion_scroll_area(list_height)
+                            .show(ui, |ui| {
+                                for (index, item) in items.iter().enumerate() {
+                                    let (rect, response) = ui.allocate_exact_size(
+                                        Vec2::new(ui.available_width(), row_height),
+                                        Sense::click(),
+                                    );
+                                    if response.hovered()
+                                        && ui.input(|input| input.pointer.delta() != Vec2::ZERO)
+                                    {
+                                        hovered = Some(index);
+                                    }
+                                    if response.clicked() {
+                                        clicked = Some(index);
+                                    }
+                                    if index == selected && self.completion.scroll_to_selected {
+                                        response.scroll_to_me(None);
+                                    }
+                                    let fill = if index == selected {
+                                        theme::alpha(palette.accent, 26)
+                                    } else if response.hovered() {
+                                        palette.hover
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    };
+                                    let painter = ui.painter();
+                                    if fill != Color32::TRANSPARENT {
+                                        painter.rect_filled(rect, 5.0, fill);
+                                    }
+                                    let marker = egui::Rect::from_center_size(
+                                        Pos2::new(rect.left() + 11.0, rect.center().y),
+                                        Vec2::splat(6.0),
+                                    );
+                                    painter.circle_filled(
+                                        marker.center(),
+                                        2.6,
+                                        if item.keyword { palette.accent } else { palette.fg_faint },
+                                    );
+                                    let font = FontId::monospace(11.8);
+                                    let shown = item.label.as_deref().unwrap_or(&item.text);
+                                    let matched_count = if index == word_count && has_ghost {
+                                        0
+                                    } else {
+                                        prefix.chars().count().min(shown.chars().count())
+                                    };
+                                    let matched: String = shown.chars().take(matched_count).collect();
+                                    let rest: String = shown.chars().skip(matched_count).collect();
+                                    let matched_galley = painter.layout_no_wrap(
+                                        matched,
+                                        font.clone(),
+                                        palette.accent,
+                                    );
+                                    let rest_galley =
+                                        painter.layout_no_wrap(rest, font.clone(), palette.fg);
+                                    let text_x = rect.left() + 22.0;
+                                    let text_y =
+                                        rect.center().y - matched_galley.size().y * 0.5;
+                                    painter.galley(
+                                        Pos2::new(text_x, text_y),
+                                        matched_galley.clone(),
+                                        palette.accent,
+                                    );
+                                    painter.galley(
+                                        Pos2::new(text_x + matched_galley.size().x, text_y),
+                                        rest_galley,
+                                        palette.fg,
+                                    );
+                                    painter.text(
+                                        Pos2::new(rect.right() - 4.0, rect.center().y),
+                                        Align2::RIGHT_CENTER,
+                                        item.detail,
+                                        FontId::proportional(8.8),
+                                        palette.fg_faint,
+                                    );
+                                }
+                            });
                         ui.add_space(4.0);
                         ui.label(
-                            RichText::new(t(
-                                lang,
-                                "Tab / Enter  accept     Esc  dismiss",
-                                "Tab / Enter  aceitar     Esc  fechar",
-                            ))
+                            RichText::new(if has_ghost {
+                                t(lang, "Tab accept · Ctrl+Enter AI · Esc dismiss",
+                                    "Tab aceita · Ctrl+Enter IA · Esc fecha")
+                            } else {
+                                t(lang, "Tab  accept     Esc  dismiss",
+                                    "Tab  aceitar     Esc  fechar")
+                            })
                             .size(8.8)
                             .color(palette.fg_faint),
                         );
                     });
             });
+        self.completion.popup_rect = Some(popup.response.rect);
+        self.completion.scroll_to_selected = false;
         if let Some(index) = clicked {
-            self.accept_completion(index);
+            match self.completion.selection_action(index, has_ghost) {
+                CompletionKey::Accept(index) => self.accept_completion(index),
+                CompletionKey::AcceptGhost => self.accept_ghost(),
+                CompletionKey::None | CompletionKey::Handled => {}
+            }
         } else if let Some(index) = hovered {
             if selected != index {
                 self.completion.selected = index;
@@ -7827,6 +8162,7 @@ impl KodemoApp {
         doc.cursor_char = cursor;
         doc.pending_cursor = Some(cursor);
         doc.last_edit = Instant::now();
+        self.completion.close();
         self.ai_due = None;
         self.ghost_controls_rect = None;
         self.invalidate_editor();
@@ -8135,11 +8471,13 @@ impl KodemoApp {
                             .color(palette.fg),
                         );
                         ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(&message)
-                                .size(11.5)
-                                .color(palette.fg_muted),
-                        );
+                        ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                            ui.label(
+                                RichText::new(&message)
+                                    .size(11.5)
+                                    .color(palette.fg_muted),
+                            );
+                        });
                     });
                 });
                 ui.add_space(14.0);
@@ -10902,6 +11240,20 @@ fn editor_id(doc_id: u64) -> Id {
     Id::new("kodemo-editor").with(doc_id)
 }
 
+fn editor_scroll_area(doc_id: u64) -> ScrollArea {
+    ScrollArea::both()
+        .id_salt(("kodemo-editor-scroll", doc_id))
+        .auto_shrink([false, false])
+        .drag_to_scroll(false)
+}
+
+fn completion_scroll_area(height: f32) -> ScrollArea {
+    ScrollArea::vertical()
+        .id_salt("kodemo-completion-list")
+        .max_height(height)
+        .auto_shrink([false, true])
+}
+
 fn menu_item(
     ui: &mut Ui,
     label: &str,
@@ -11503,6 +11855,389 @@ fn encode_path(path: &Path) -> String {
 mod auto_close_tests {
     use super::{auto_close_edit, file_url};
     use crate::syntax::Language;
+
+    #[test]
+    fn completion_menu_keeps_ai_available_without_interrupting_word_selection() {
+        use super::{CompletionKey, CompletionState};
+        use eframe::egui::{self, Event, Key, Modifiers};
+
+        let ctx = egui::Context::default();
+        let mut completion = CompletionState {
+            open: true,
+            doc_id: 7,
+            text_hash: 42,
+            items: vec![
+                crate::assist::CompletionItem {
+                    text: "first".to_owned(), label: None, detail: "word", keyword: false,
+                },
+                crate::assist::CompletionItem {
+                    text: "second".to_owned(), label: None, detail: "word", keyword: false,
+                },
+            ],
+            ..Default::default()
+        };
+        let suggestion = crate::ai::Suggestion { text: "generated".to_owned(), start: 3 };
+        assert!(completion.matching_ghost(Some(&suggestion), 7, 3).is_some());
+        assert!(completion.matching_ghost(Some(&suggestion), 8, 3).is_none());
+        assert!(completion.matching_ghost(Some(&suggestion), 7, 4).is_none());
+        let key = |key| Event::Key {
+            key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
+        };
+        let mut result = CompletionKey::None;
+        let _ = ctx.run(egui::RawInput { events: vec![key(Key::ArrowDown)], ..Default::default() }, |ctx| {
+            result = completion.handle_keys(ctx, 3, true);
+        });
+        assert_eq!(result, CompletionKey::Handled);
+        assert_eq!(completion.selected, 1);
+        assert!(completion.open);
+        let _ = ctx.run(egui::RawInput { events: vec![key(Key::Tab)], ..Default::default() }, |ctx| {
+            result = completion.handle_keys(ctx, 3, true);
+        });
+        assert_eq!(result, CompletionKey::Accept(1));
+        let _ = ctx.run(egui::RawInput { events: vec![key(Key::ArrowDown)], ..Default::default() }, |ctx| {
+            result = completion.handle_keys(ctx, 3, true);
+        });
+        assert_eq!(completion.selected, 2);
+        assert_eq!(completion.selection_action(2, true), CompletionKey::AcceptGhost);
+        assert_eq!(completion.selection_action(2, false), CompletionKey::None);
+        let _ = ctx.run(egui::RawInput { events: vec![key(Key::Tab)], ..Default::default() }, |ctx| {
+            result = completion.handle_keys(ctx, 3, true);
+        });
+        assert_eq!(result, CompletionKey::AcceptGhost);
+        let ctrl_enter = Event::Key {
+            key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::CTRL,
+        };
+        let _ = ctx.run(egui::RawInput {
+            events: vec![ctrl_enter.clone()], modifiers: Modifiers::CTRL, ..Default::default()
+        }, |ctx| result = completion.handle_keys(ctx, 3, true));
+        assert_eq!(result, CompletionKey::AcceptGhost);
+        assert!(completion.open);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            result = completion.handle_keys(ctx, 3, false);
+        });
+        assert_eq!(result, CompletionKey::None);
+        assert_eq!(completion.selected, 1);
+        let _ = ctx.run(egui::RawInput { events: vec![key(Key::Escape)], ..Default::default() }, |ctx| {
+            result = completion.handle_keys(ctx, 3, true);
+        });
+        assert_eq!(result, CompletionKey::Handled);
+        assert!(!completion.open);
+        assert!(completion.matching_ghost(Some(&suggestion), 7, 3).is_none());
+        assert!(completion.is_suppressed(7, 42, 3));
+        assert!(!completion.is_suppressed(7, 42, 4));
+        completion.open = true;
+        let mut enter_available = false;
+        let _ = ctx.run(egui::RawInput {
+            events: vec![ctrl_enter], modifiers: Modifiers::CTRL, ..Default::default()
+        }, |ctx| {
+            result = completion.handle_keys(ctx, 3, false);
+            enter_available = ctx.input(|input| input.key_pressed(Key::Enter));
+        });
+        assert_eq!(result, CompletionKey::None);
+        assert!(enter_available);
+    }
+
+    #[test]
+    fn completion_popup_keeps_mouse_interaction_until_release() {
+        use eframe::egui::{self, Event, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        let completion = super::CompletionState {
+            open: true,
+            popup_rect: Some(egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(100.0, 100.0))),
+            ..Default::default()
+        };
+        let pos = egui::pos2(30.0, 30.0);
+        let event = |pos, pressed| Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        let mut interacting = false;
+        let _ = ctx.run(egui::RawInput {
+            events: vec![Event::PointerMoved(pos), event(pos, true)],
+            ..Default::default()
+        }, |ctx| interacting = completion.pointer_interacting(ctx));
+        assert!(interacting);
+        let _ = ctx.run(egui::RawInput { events: vec![event(pos, false)], ..Default::default() },
+            |ctx| interacting = completion.pointer_interacting(ctx));
+        assert!(interacting);
+        let outside = egui::pos2(200.0, 200.0);
+        let _ = ctx.run(egui::RawInput {
+            events: vec![Event::PointerMoved(outside), event(outside, true)],
+            ..Default::default()
+        }, |ctx| interacting = completion.pointer_interacting(ctx));
+        assert!(!interacting);
+    }
+
+    #[test]
+    fn completion_item_can_be_clicked_without_losing_editor_focus() {
+        use eframe::egui::{self, Event, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        let editor = egui::Id::new("completion-test-editor");
+        let mut completion = super::CompletionState { open: true, ..Default::default() };
+        let mut text = "example".to_owned();
+        let mut clicked = false;
+        ctx.memory_mut(|memory| memory.request_focus(editor));
+        let mut frame = |events: Vec<Event>| {
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))),
+                events,
+                ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let response = ui.add(egui::TextEdit::singleline(&mut text).id(editor));
+                    if !completion.keep_editor_focus(ctx, editor, response.has_focus()) {
+                        completion.close();
+                    }
+                });
+                if completion.open {
+                    let popup = egui::Area::new(egui::Id::new("completion-test-popup"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(egui::pos2(20.0, 80.0))
+                        .show(ctx, |ui| ui.button("completion"));
+                    clicked |= popup.inner.clicked();
+                    completion.popup_rect = Some(popup.response.rect);
+                }
+            });
+        };
+        frame(vec![]);
+        frame(vec![]);
+        let pos = egui::pos2(40.0, 90.0);
+        let button = |pressed| Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        frame(vec![Event::PointerMoved(pos), button(true)]);
+        frame(vec![button(false)]);
+        assert!(clicked);
+        assert!(ctx.memory(|memory| memory.has_focus(editor)));
+    }
+
+    #[test]
+    fn completion_list_scrolls_for_keyboard_and_wheel() {
+        use eframe::egui::{self, Event, Key, Modifiers, MouseWheelUnit};
+        let ctx = egui::Context::default();
+        let mut completion = super::CompletionState {
+            open: true,
+            items: (0..12).map(|index| crate::assist::CompletionItem {
+                text: format!("item{index}"), label: None, detail: "word", keyword: false,
+            }).collect(),
+            ..Default::default()
+        };
+        let mut frame = |events: Vec<Event>| {
+            let mut result = None;
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 180.0))),
+                events,
+                ..Default::default()
+            }, |ctx| {
+                completion.handle_keys(ctx, 3, false);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let scroll = super::completion_scroll_area(90.0).show(ui, |ui| {
+                        for index in 0..completion.items.len() {
+                            let response = ui.allocate_response(egui::vec2(200.0, 24.0), egui::Sense::click());
+                            if index == completion.selected && completion.scroll_to_selected {
+                                response.scroll_to_me(None);
+                            }
+                        }
+                    });
+                    completion.scroll_to_selected = false;
+                    result = Some((scroll.inner_rect, scroll.state.offset.y));
+                });
+            });
+            result.unwrap()
+        };
+        let (rect, _) = frame(vec![]);
+        let key = Event::Key {
+            key: Key::ArrowDown, physical_key: None, pressed: true, repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        for _ in 0..9 {
+            frame(vec![key.clone()]);
+        }
+        let (_, after_key) = frame(vec![]);
+        assert!(after_key > 0.0, "keyboard selection should scroll into view");
+        frame(vec![Event::PointerMoved(rect.center())]);
+        let (_, after_wheel) = frame(vec![Event::MouseWheel {
+            unit: MouseWheelUnit::Point, delta: egui::vec2(0.0, 80.0), modifiers: Modifiers::NONE,
+        }]);
+        assert!(after_wheel < after_key, "mouse wheel should scroll the list");
+    }
+
+    #[test]
+    fn editor_mouse_drag_does_not_scroll_but_wheel_does() {
+        use eframe::egui::{self, Event, Modifiers, MouseWheelUnit, PointerButton};
+
+        let ctx = egui::Context::default();
+        let frame = |events: Vec<Event>| {
+            let mut result = None;
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 180.0),
+                )),
+                events,
+                ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let scroll = super::editor_scroll_area(42).show(ui, |ui| {
+                        ui.set_min_size(egui::vec2(500.0, 1500.0));
+                    });
+                    result = Some((scroll.inner_rect, scroll.state.offset));
+                });
+            });
+            result.unwrap()
+        };
+        let (rect, _) = frame(vec![]);
+        frame(vec![]);
+        let start = egui::pos2(rect.left() + 40.0, rect.bottom() - 20.0);
+        let end = start - egui::vec2(0.0, 80.0);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(vec![Event::PointerMoved(start), button(start, true)]);
+        let (_, offset) = frame(vec![Event::PointerMoved(end)]);
+        frame(vec![button(end, false)]);
+        assert_eq!(offset, egui::Vec2::ZERO);
+        let (_, offset) = frame(vec![Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -80.0),
+            modifiers: Modifiers::NONE,
+        }]);
+        assert!(offset.y > 0.0, "the mouse wheel should still scroll");
+    }
+
+    #[test]
+    fn editor_mouse_drag_selects_text_without_hover_caret() {
+        use eframe::egui::{self, Event, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        let palette = crate::theme::builtin("Kodemo Dark").unwrap();
+        crate::theme::install_fonts(&ctx, 13.0, 13.0);
+        crate::theme::apply_style(&ctx, &crate::settings::Settings::default(), &palette);
+        let mut text = format!("abcdefghijklmno\n/* header\n * details\n */\n{}", "line\n".repeat(80));
+        let mut cache: Option<std::sync::Arc<egui::Galley>> = None;
+        let mut frame = |events: Vec<Event>| {
+            let mut result = None;
+            let full = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 180.0))),
+                events,
+                ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    super::editor_scroll_area(1)
+                        .show(ui, |ui| {
+                        ui.add_space(8.0);
+                        ui.horizontal_top(|ui| {
+                            ui.add_space(35.0);
+                            let font = crate::theme::editor_font(13.0);
+                            let mut layouter = |ui: &egui::Ui, text: &str, _: f32| {
+                                if let Some(galley) = &cache {
+                                    return galley.clone();
+                                }
+                                let job = crate::syntax::highlight(
+                                    text, Language::Rust, font.clone(), f32::INFINITY, &palette,
+                                );
+                                let galley = ui.fonts(|fonts| fonts.layout_job(job));
+                                cache = Some(galley.clone());
+                                galley
+                            };
+                            let output = egui::TextEdit::multiline(&mut text)
+                                .id(super::editor_id(1))
+                                .font(font.clone())
+                                .desired_width(400.0)
+                                .desired_rows(28)
+                                .frame(false)
+                                .margin(egui::Margin::ZERO)
+                                .lock_focus(true)
+                                .layouter(&mut layouter)
+                                .show(ui);
+                            let point = |index| {
+                                let cursor = output.galley.from_ccursor(egui::text::CCursor::new(index));
+                                output.galley.pos_from_cursor(&cursor).center() + output.galley_pos.to_vec2()
+                            };
+                            result = Some((point(2), point(10), output.cursor_range.map(|range| {
+                                let range = range.as_ccursor_range();
+                                (range.primary.index, range.secondary.index)
+                            })));
+                        });
+                    });
+                });
+            });
+            (result.unwrap(), full.shapes)
+        };
+        let ((start, end, _), _) = frame(vec![]);
+        let (_, hover_shapes) = frame(vec![Event::PointerMoved(end)]);
+        assert!(!hover_shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::LineSegment { stroke, .. } if stroke.color == palette.accent
+        )), "moving over unfocused text should not paint a cursor");
+        let button = |pos, pressed| Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        frame(vec![Event::PointerMoved(start), button(start, true)]);
+        frame(vec![Event::PointerMoved(end)]);
+        let ((_, _, range), shapes) = frame(vec![button(end, false)]);
+        let (primary, secondary) = range.unwrap();
+        assert_eq!((primary.min(secondary), primary.max(secondary)), (2, 10));
+        assert!(shapes.iter().any(|shape| match &shape.shape {
+            egui::Shape::Text(text) => text.galley.rows.iter().any(|row| {
+                row.visuals.mesh.vertices.iter().any(|vertex| vertex.color == palette.selection)
+            }),
+            _ => false,
+        }), "selected text should be visibly highlighted");
+        let ((_, _, after_hover), _) = frame(vec![Event::PointerMoved(start)]);
+        assert_eq!(after_hover, Some((primary, secondary)));
+    }
+
+    #[test]
+    fn deletion_roots_do_not_repeat_nested_items() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("kodemo-delete-plan-{}-{unique}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let dir = root.join("folder");
+        std::fs::create_dir(&dir).unwrap();
+        let child = dir.join("child.rs");
+        let other = root.join("other.rs");
+        assert_eq!(super::deletion_roots(vec![child, other.clone(), dir.clone(), dir.clone()]), vec![dir, other]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn confirmed_batch_reports_failures_and_removes_successful_items() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("kodemo-delete-{}-{unique}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("file.rs");
+        let dir = root.join("folder");
+        let missing = root.join("missing");
+        std::fs::write(&file, "test").unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("nested.rs"), "test").unwrap();
+        let (deleted, errors) = super::delete_confirmed_paths(&[file.clone(), missing.clone(), dir.clone()]);
+        assert_eq!(deleted, vec![file.clone(), dir.clone()]);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains(&missing.display().to_string()));
+        assert!(!file.exists() && !dir.exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deleting_a_directory_symlink_preserves_its_target() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("kodemo-symlink-{}-{unique}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let target = root.join("target");
+        let link = root.join("link");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("keep.rs"), "test").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let (deleted, errors) = super::delete_confirmed_paths(&[link.clone()]);
+        assert_eq!(deleted, vec![link.clone()]);
+        assert!(errors.is_empty());
+        assert!(!link.exists());
+        assert!(target.join("keep.rs").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn file_urls_keep_slashes_and_escape_spaces() {
