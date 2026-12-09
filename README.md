@@ -110,7 +110,8 @@ Kodemo targets machines that other IDEs have left behind.
 | Display | 1024 × 600 |
 | OS | Linux (X11; Wayland through XWayland), Windows 10, macOS 11 |
 | Libraries | `libgl1`, `libx11-6`, `libxkbcommon0`, `libfontconfig1`, `libwebkit2gtk-4.1-0`, `curl` |
-| Optional | `git` for the Git panel, `ffmpeg`/`ffprobe` for SVG and video hover previews, `mpv`/`ffplay` for video hover sound, `pw-play`/`paplay`/`aplay` for low-latency UI cues |
+| Media and UI helpers (required) | `ffmpeg`/`ffprobe` for SVG and video hover frames, `mpv` for hover sound and inline media, `pipewire-bin` or `pulseaudio-utils` for low-latency UI cues, `yad` or `zenity` for native file and folder dialogs |
+| Optional | `git` for the Git panel |
 
 ### Recommended
 
@@ -189,7 +190,7 @@ sudo apt install build-essential pkg-config libgl1-mesa-dev libx11-dev \
     curl
 ```
 
-The WebKitGTK and `curl` runtime pieces are required for the embedded preview and model downloads. `ffmpeg`, `mpv` and `git` are optional preview/audio/source-control helpers.
+The WebKitGTK and `curl` runtime pieces are required for the embedded preview and model downloads. The `.deb` also depends on `ffmpeg`, `mpv`, `pipewire-bin | pulseaudio-utils` and `yad | zenity`: hover previews, inline media, UI sounds and the native file dialog now work out of the box instead of silently falling back. `git` stays optional for source control.
 
 ### 2. Build
 
@@ -349,6 +350,18 @@ This first GitHub Alpha focuses on the details that make the editor feel finishe
 - **Video hover previews** play the video with ffmpeg instead of freezing on one frame, loop while hovered, and stop the decoder when the pointer leaves.
 - **Setup completion** places “Your setup is done!” exactly in the center of the window, both horizontally and vertically. The `.deb` post-install step launches that same `kodemo --setup-done` window instead of a Yad dialog, so both paths share the 720 × 520 layout and typography.
 - **UI sounds** use preloaded PCM WAV clips with low-latency players (`pw-play`, `paplay`, `aplay`, then `mpv`/`ffplay`), so success and error cues start without the previous MP3 delay.
+- **Ghost autocomplete, second pass** — suggestions are compared with collapsed whitespace, so a line rewritten with different indentation is still recognised as a duplicate; text that repeats the line being typed or the code already to the right of the caret is dropped, and an empty or all-duplicate answer is retried once with the same FIM anchors before the caret is left bare. A tiny line-spanning filter keeps the ghost chip from covering existing characters.
+- **Butter-smooth terminal** — the terminal renders only the rows inside the viewport on a fixed row grid (thousands of lines no longer cost a layout pass each frame) and the wheel moves an eased scroll target, so output follows a frame-rate independent curve instead of jumping in discrete steps. Follow mode keeps the newest line in view until you scroll up.
+- **Popup close animations** — every dialog (About, Settings, Help, Quick Open, CSS Design Tools, maintenance/update, prompt, confirm, missing-tool and the inline colour picker) fades out over 130 ms with its backdrop and panel fill, matching the fade it gets on open; interactions are disabled while it fades.
+- **Start page** — the Recent heading and its “Close All” action are centred together on one 16 px baseline, over a centred block of recent files/folders that use 17 px rows with a 1 px gap, so the section lines up with the hero above and each remove button stays next to its name.
+- **Title bar** — the logo and “Kodemo” label are flush to the bar's own gutter with no extra horizontal margin, and the transparent matte around the icon is colour-bled from the mark so no pale rim can appear at any size or theme.
+- **Window fade-in** — measured from the first painted frame rather than process start, so the 220 ms fade actually appears instead of being consumed by font and model startup.
+- **Editor drag scroll** — dragging a selection past the top or bottom edge scrolls the view, with speed ramping the further the pointer moves beyond the edge.
+- **Mandatory media helpers** — the `.deb` now depends on `ffmpeg`, `mpv`, `pipewire-bin | pulseaudio-utils` and `yad | zenity`, so hover previews, inline audio/video, UI cues and the native picker are guaranteed present.
+- **Chrome details** — the title bar measures the logo and “Kodemo” label instead of using a fixed box, the sidebar search field wraps long queries mid-word, recent files/folders keep their remove button tight against the name, and the AI composer's Send button uses the high-contrast on-accent text colour.
+- **Asset cleanup** — the PNGs had semi-transparent white edge pixels left by background removal; those fringe pixels now take the colour of the neighbouring subject, removing the pale outline around Kodemi, the banner and the icon.
+- **About** — a creator note, “Made in Brazil 🇧🇷, with ❤️”, with the flag and heart painted as vectors so no emoji font is needed.
+- **Lower overhead** — the editor no longer clones the whole document on every frame to detect auto-close pairs, and the GL surface requests no depth, stencil or MSAA attachments so drivers pick their fastest config.
 
 ---
 

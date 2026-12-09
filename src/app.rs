@@ -295,6 +295,7 @@ enum PromptKind {
     GoToLine,
 }
 
+#[derive(Clone)]
 struct PromptDialog {
     kind: PromptKind,
     title: String,
@@ -430,6 +431,12 @@ pub struct KodemoApp {
     plan_generate_project: bool,
     install_job: Option<(InstallTarget, InstallJob)>,
     missing_tool: Option<MissingTool>,
+    /// True while a dismissed dialog is fading out. The data stays around for
+    /// the 130 ms animation and is dropped once the opacity reaches zero.
+    prompt_fading: bool,
+    confirm_fading: bool,
+    missing_tool_fading: bool,
+    color_pick_fading: bool,
     ai_review: Vec<String>,
     ai_underlines: Vec<DiagnosticSpan>,
     ghost_shown_at: Option<Instant>,
@@ -483,6 +490,11 @@ pub struct KodemoApp {
     close_requested_handled: bool,
     view_initialized: bool,
     started: Instant,
+    /// When the first frame was actually painted. `started` is set while the
+    /// app is still loading fonts and the model, so measuring the opening fade
+    /// from it made the window snap in: the 180 ms were already gone before
+    /// anything was drawn.
+    first_frame_at: Option<Instant>,
     last_trim: Instant,
 }
 
@@ -593,6 +605,10 @@ impl KodemoApp {
             plan_generate_project: false,
             install_job: None,
             missing_tool: None,
+            prompt_fading: false,
+            confirm_fading: false,
+            missing_tool_fading: false,
+            color_pick_fading: false,
             ai_review: Vec::new(),
             ai_underlines: Vec::new(),
             ghost_shown_at: None,
@@ -647,6 +663,7 @@ impl KodemoApp {
             close_requested_handled: false,
             view_initialized: false,
             started: Instant::now(),
+            first_frame_at: None,
             last_trim: Instant::now(),
             settings,
         };
@@ -785,6 +802,24 @@ impl KodemoApp {
             || self.prompt.is_some()
             || self.confirm.is_some()
             || ctx.memory(|m| m.any_popup_open())
+    }
+
+    /// Popup opacity, eased in both directions. Popups used to vanish on the
+    /// frame they were dismissed; keeping the modal alive while the value
+    /// falls to zero gives them the same fade-out the side panels have.
+    fn popup_alpha(&self, ctx: &egui::Context, id: Id, open: bool) -> f32 {
+        let time = if self.settings.animations {
+            0.13
+        } else {
+            0.0
+        };
+        let alpha = ctx.animate_bool_with_time_and_easing(id.with("popup-fade"), open, time, |t| {
+            t * t * (3.0 - 2.0 * t)
+        });
+        if alpha > 0.001 && !open {
+            ctx.request_repaint();
+        }
+        alpha
     }
 
     fn apply_theme(&mut self, ctx: &egui::Context) {
@@ -1110,7 +1145,7 @@ impl KodemoApp {
             return;
         }
         if self.docs.iter().any(Document::modified) {
-            self.confirm = Some(ConfirmDialog {
+            self.set_confirm(ConfirmDialog {
                 kind: ConfirmKind::CloseProject,
                 message: t(
                     self.lang(),
@@ -1174,7 +1209,7 @@ impl KodemoApp {
         };
         if doc.modified() {
             let name = doc.title.clone();
-            self.confirm = Some(ConfirmDialog {
+            self.set_confirm(ConfirmDialog {
                 kind: ConfirmKind::CloseTab(index),
                 message: if self.lang().is_pt() {
                     format!("Deseja salvar as alterações em “{name}”?")
@@ -1947,7 +1982,7 @@ impl KodemoApp {
         match action {
             ExplorerAction::OpenFile(path) => self.open_path(path, None, true),
             ExplorerAction::NewFile(parent) => {
-                self.prompt = Some(PromptDialog {
+                self.set_prompt(PromptDialog {
                     kind: PromptKind::NewFile(parent),
                     title: t(self.lang(), "New File", "Novo arquivo").to_owned(),
                     value: String::new(),
@@ -1959,7 +1994,7 @@ impl KodemoApp {
                 // Folder creation stays inside egui: a two-field native chooser
                 // is slower than the compact inline prompt and looks foreign in
                 // the editor. Files still use the platform save dialog.
-                self.prompt = Some(PromptDialog {
+                self.set_prompt(PromptDialog {
                     kind: PromptKind::NewFolder(parent),
                     title: t(self.lang(), "New Folder", "Nova pasta").to_owned(),
                     value: String::new(),
@@ -1973,7 +2008,7 @@ impl KodemoApp {
                     .and_then(|n| n.to_str())
                     .unwrap_or_default()
                     .to_owned();
-                self.prompt = Some(PromptDialog {
+                self.set_prompt(PromptDialog {
                     kind: PromptKind::Rename(path),
                     title: t(self.lang(), "Rename", "Renomear").to_owned(),
                     value,
@@ -1982,7 +2017,7 @@ impl KodemoApp {
                 });
             }
             ExplorerAction::Delete(path) => {
-                self.confirm = Some(ConfirmDialog {
+                self.set_confirm(ConfirmDialog {
                     kind: ConfirmKind::Delete(path.clone()),
                     message: format!(
                         "{} “{}”?",
@@ -2238,7 +2273,7 @@ impl KodemoApp {
         match command {
             Command::NewFile => {
                 let parent = self.root_for_new_file();
-                self.prompt = Some(PromptDialog {
+                self.set_prompt(PromptDialog {
                     kind: PromptKind::NewFile(parent),
                     title: t(self.lang(), "New File", "Novo arquivo").to_owned(),
                     value: String::new(),
@@ -2248,7 +2283,7 @@ impl KodemoApp {
             }
             Command::NewFolder => {
                 let parent = self.root_for_new_file();
-                self.prompt = Some(PromptDialog {
+                self.set_prompt(PromptDialog {
                     kind: PromptKind::NewFolder(parent),
                     title: t(self.lang(), "New Folder", "Nova pasta").to_owned(),
                     value: String::new(),
@@ -2315,7 +2350,7 @@ impl KodemoApp {
             }
             Command::RenameWorkspace => {
                 if let Some(root) = self.workspace() {
-                    self.prompt = Some(PromptDialog {
+                    self.set_prompt(PromptDialog {
                         kind: PromptKind::Rename(root.clone()),
                         title: t(self.lang(), "Rename Workspace", "Renomear pasta de trabalho").to_owned(),
                         value: root
@@ -2345,7 +2380,7 @@ impl KodemoApp {
                 self.search.focus = true;
             }
             Command::GoToLine => {
-                self.prompt = Some(PromptDialog {
+                self.set_prompt(PromptDialog {
                     kind: PromptKind::GoToLine,
                     title: t(self.lang(), "Go to Line", "Ir para a linha").to_owned(),
                     value: String::new(),
@@ -2587,7 +2622,7 @@ impl KodemoApp {
 
     fn request_exit(&mut self, ctx: &egui::Context) {
         if self.docs.iter().any(Document::modified) {
-            self.confirm = Some(ConfirmDialog {
+            self.set_confirm(ConfirmDialog {
                 kind: ConfirmKind::CloseApp,
                 message: t(
                     self.lang(),
@@ -2842,7 +2877,7 @@ impl KodemoApp {
         match prompt.kind.clone() {
             PromptKind::NewFile(parent) => {
                 let Some(name) = util::sanitize_file_name(&prompt.value) else {
-                    self.prompt = Some(PromptDialog {
+                    self.set_prompt(PromptDialog {
                         error: Some(
                             t(self.lang(), "Type a valid file name.", "Digite um nome de arquivo válido.")
                                 .to_owned(),
@@ -2853,7 +2888,7 @@ impl KodemoApp {
                 };
                 let path = parent.join(&name);
                 if path.exists() {
-                    self.prompt = Some(PromptDialog {
+                    self.set_prompt(PromptDialog {
                         error: Some(t(self.lang(), "That file already exists.", "Esse arquivo já existe.").to_owned()),
                         ..prompt
                     });
@@ -2894,7 +2929,7 @@ impl KodemoApp {
             }
             PromptKind::NewFolder(parent) => {
                 let Some(name) = util::sanitize_file_name(&prompt.value) else {
-                    self.prompt = Some(PromptDialog {
+                    self.set_prompt(PromptDialog {
                         error: Some(t(self.lang(), "Type a valid folder name.", "Digite um nome de pasta válido.").to_owned()),
                         ..prompt
                     });
@@ -2915,7 +2950,7 @@ impl KodemoApp {
                         );
                     }
                     Err(err) => {
-                        self.prompt = Some(PromptDialog {
+                        self.set_prompt(PromptDialog {
                             error: Some(err),
                             ..prompt
                         });
@@ -2924,7 +2959,7 @@ impl KodemoApp {
             }
             PromptKind::Rename(old) => {
                 let Some(name) = util::sanitize_file_name(&prompt.value) else {
-                    self.prompt = Some(PromptDialog {
+                    self.set_prompt(PromptDialog {
                         error: Some(t(self.lang(), "Type a valid name.", "Digite um nome válido.").to_owned()),
                         ..prompt
                     });
@@ -2935,7 +2970,7 @@ impl KodemoApp {
                 };
                 let new = parent.join(&name);
                 if new.exists() && new != old {
-                    self.prompt = Some(PromptDialog {
+                    self.set_prompt(PromptDialog {
                         error: Some(t(self.lang(), "That name is already in use.", "Esse nome já está em uso.").to_owned()),
                         ..prompt
                     });
@@ -2969,7 +3004,7 @@ impl KodemoApp {
                         );
                     }
                     Err(err) => {
-                        self.prompt = Some(PromptDialog {
+                        self.set_prompt(PromptDialog {
                             error: Some(format!("{err}")),
                             ..prompt
                         });
@@ -2980,7 +3015,7 @@ impl KodemoApp {
                 if let Ok(line) = prompt.value.trim().parse::<usize>() {
                     self.set_pending_line(self.active, line);
                 } else {
-                    self.prompt = Some(PromptDialog {
+                    self.set_prompt(PromptDialog {
                         error: Some(t(self.lang(), "Type a line number.", "Digite um número de linha.").to_owned()),
                         ..prompt
                     });
@@ -3056,6 +3091,7 @@ impl eframe::App for KodemoApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let first_frame_at = *self.first_frame_at.get_or_insert_with(Instant::now);
         if let Some(start) = self.closing_since {
             if start.elapsed() >= Duration::from_millis(180) {
                 self.allow_close = true;
@@ -3070,7 +3106,7 @@ impl eframe::App for KodemoApp {
                 self.close_requested_handled = true;
                 if self.docs.iter().any(Document::modified) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                    self.confirm = Some(ConfirmDialog {
+                    self.set_confirm(ConfirmDialog {
                         kind: ConfirmKind::CloseApp,
                         message: t(
                             self.lang(),
@@ -3293,20 +3329,23 @@ impl eframe::App for KodemoApp {
                 Color32::from_black_alpha((t * 255.0) as u8),
             );
             ctx.request_repaint_after(Duration::from_millis(16));
-        } else if self.started.elapsed() < Duration::from_millis(180) {
-            // Symmetric opening fade, so the window appears instead of
-            // snapping into place.
-            let t = (self.started.elapsed().as_secs_f32() / 0.18).clamp(0.0, 1.0);
-            let painter = ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Foreground,
-                Id::new("kodemo-open-fade"),
-            ));
-            painter.rect_filled(
-                ctx.screen_rect(),
-                0.0,
-                Color32::from_black_alpha(((1.0 - t) * 255.0) as u8),
-            );
-            ctx.request_repaint_after(Duration::from_millis(16));
+        } else {
+            // Symmetric opening fade, measured from the first painted frame so
+            // the window actually appears instead of snapping into place after
+            // startup work ate the animation.
+            let t = (first_frame_at.elapsed().as_secs_f32() / 0.22).clamp(0.0, 1.0);
+            if t < 1.0 {
+                let painter = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    Id::new("kodemo-open-fade"),
+                ));
+                painter.rect_filled(
+                    ctx.screen_rect(),
+                    0.0,
+                    Color32::from_black_alpha(((1.0 - t) * 255.0) as u8),
+                );
+                ctx.request_repaint_after(Duration::from_millis(16));
+            }
         }
     }
 }
@@ -3475,8 +3514,9 @@ impl KodemoApp {
                             }
                             for file in recent_files.iter().take(10) {
                                 ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
                                     let label = util::trimmed_center(&format_relative(Path::new(file)), 58);
-                                    if ui.add(egui::Button::new(label).frame(false).min_size(Vec2::new(240.0, 0.0))).clicked() {
+                                    if ui.add(egui::Button::new(label).frame(false).min_size(Vec2::new(232.0, 0.0))).clicked() {
                                         *command = Some(Command::OpenRecentFile(file.clone()));
                                         ui.close_menu();
                                     }
@@ -3490,8 +3530,9 @@ impl KodemoApp {
                                 ui.separator();
                                 for folder in recent_folders.iter().take(6) {
                                     ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
                                         let label = util::trimmed_center(&format_relative(Path::new(folder)), 58);
-                                        if ui.add(egui::Button::new(label).frame(false).min_size(Vec2::new(240.0, 0.0))).clicked() {
+                                        if ui.add(egui::Button::new(label).frame(false).min_size(Vec2::new(232.0, 0.0))).clicked() {
                                             *command = Some(Command::OpenRecentFolder(folder.clone()));
                                             ui.close_menu();
                                         }
@@ -3613,8 +3654,34 @@ impl KodemoApp {
                 ui.visuals_mut().widgets.active.weak_bg_fill = palette.panel_alt;
                 ui.visuals_mut().widgets.active.bg_fill = palette.panel_alt;
                 ui.horizontal_centered(|ui| {
-                    ui.add_space(6.0);
-                    let brand_width = if mini { 30.0 } else { 77.0 };
+                    // 10 px gutter on the left; the divider below is painted
+                    // the same distance past the label so both sides match.
+                    ui.add_space(10.0);
+                    // The brand block is measured instead of hard-coded: the
+                    // old 77 px box was narrower than the logo plus "Kodemo"
+                    // at this display size, so the label ran into the divider
+                    // and the icon looked off-centre.
+                    let label = "Kodemo";
+                    let label_font = theme::display_font(13.0);
+                    let label_width = if mini {
+                        0.0
+                    } else {
+                        ui.painter()
+                            .layout_no_wrap(label.to_owned(), label_font.clone(), palette.fg)
+                            .size()
+                            .x
+                    };
+                    // No horizontal margin around the mark and the label: the
+                    // group sits flush inside the bar's own gutter.
+                    let logo_size = 18.0;
+                    let left_pad = 0.0;
+                    let logo_gap = 6.0;
+                    let right_pad = 0.0;
+                    let brand_width = if mini {
+                        logo_size
+                    } else {
+                        left_pad + logo_size + logo_gap + label_width + right_pad
+                    };
                     let (brand_rect, brand) = ui.allocate_exact_size(
                         Vec2::new(brand_width, 26.0),
                         Sense::click_and_drag(),
@@ -3634,8 +3701,8 @@ impl KodemoApp {
                             .rect_filled(brand_rect, 6.0, palette.hover);
                     }
                     let logo_rect = egui::Rect::from_center_size(
-                        Pos2::new(brand_rect.left() + 14.0, brand_rect.center().y),
-                        Vec2::splat(17.0),
+                        Pos2::new(brand_rect.left() + left_pad + logo_size * 0.5, brand_rect.center().y),
+                        Vec2::splat(logo_size),
                     );
                     if let Some(texture) = &logo {
                         ui.painter().image(
@@ -3649,16 +3716,31 @@ impl KodemoApp {
                     }
                     if !mini {
                         ui.painter().text(
-                            Pos2::new(brand_rect.left() + 27.0, brand_rect.center().y),
+                            Pos2::new(
+                                brand_rect.left() + left_pad + logo_size + logo_gap,
+                                brand_rect.center().y,
+                            ),
                             Align2::LEFT_CENTER,
-                            "Kodemo",
-                            theme::display_font(13.5),
+                            label,
+                            label_font,
                             palette.fg,
                         );
                     }
-                    ui.add_space(3.0);
-                    ui.separator();
-                    ui.add_space(4.0);
+                    // The divider is painted at a measured position so the
+                    // gap after the label matches the 2 px gutter before the
+                    // logo; the Separator widget's own spacing made the right
+                    // margin several times wider than the left one.
+                    let item_gap = ui.spacing().item_spacing.x;
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    let divider_x = brand_rect.right() + 10.0;
+                    ui.add_space((divider_x - ui.cursor().min.x).max(0.0));
+                    ui.painter().vline(
+                        divider_x.round() + 0.5,
+                        ui.max_rect().y_range(),
+                        ui.visuals().widgets.noninteractive.bg_stroke,
+                    );
+                    ui.add_space(6.0);
+                    ui.spacing_mut().item_spacing.x = item_gap;
 
                     if mini {
                         ui.menu_button("☰", |ui| {
@@ -4330,11 +4412,16 @@ impl KodemoApp {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.add_space(pad);
+            // A wrapping field instead of a single line: a long symbol or
+            // path stays visible and breaks mid-word, where the old field
+            // scrolled the beginning out of view.
             let response = ui.add(
-                TextEdit::singleline(&mut self.search.query)
+                TextEdit::multiline(&mut self.search.query)
+                    .id_salt("kodemo-search-query")
                     .hint_text(t(lang, "Search in files", "Pesquisar nos arquivos"))
                     .font(FontId::proportional(12.5))
                     .desired_width(f32::INFINITY)
+                    .desired_rows(1)
                     .margin(Margin::symmetric(7, 5)),
             );
             if self.search.focus {
@@ -4342,6 +4429,10 @@ impl KodemoApp {
                 self.search.focus = false;
             }
             if response.changed() {
+                // Keep it a single search term even though the widget wraps.
+                if self.search.query.contains('\n') {
+                    self.search.query = self.search.query.replace('\n', " ");
+                }
                 self.search.last_started.clear();
                 self.search.rx = None;
                 self.search.searching = false;
@@ -5201,9 +5292,14 @@ impl KodemoApp {
                     if ui
                         .add_sized(
                             [room.max(80.0), 26.0],
-                            egui::Button::new(RichText::new(send_label).size(10.0))
-                                .fill(palette.accent)
-                                .corner_radius(5.0),
+                            egui::Button::new(
+                                RichText::new(send_label)
+                                    .size(10.0)
+                                    .strong()
+                                    .color(palette.accent_fg),
+                            )
+                            .fill(palette.accent)
+                            .corner_radius(5.0),
                         )
                         .clicked()
                     {
@@ -5227,9 +5323,14 @@ impl KodemoApp {
                 if ui
                     .add_sized(
                         [button_width, 26.0],
-                        egui::Button::new(RichText::new(send_label).size(10.0))
-                            .fill(palette.accent)
-                            .corner_radius(5.0),
+                        egui::Button::new(
+                            RichText::new(send_label)
+                                .size(10.0)
+                                .strong()
+                                .color(palette.accent_fg),
+                        )
+                        .fill(palette.accent)
+                        .corner_radius(5.0),
                     )
                     .clicked()
                 {
@@ -6732,8 +6833,18 @@ impl KodemoApp {
         let mut caret_anchor: Option<Pos2> = None;
         let mut editor_focused = false;
         // Kept for one frame so a single typed character can be paired with its
-        // closing bracket, quote or HTML tag.
-        let previous_text = if self.settings.auto_close {
+        // closing bracket, quote or HTML tag. Only cloned when a text event
+        // actually arrived: copying the whole document every frame was a
+        // measurable chunk of CPU (and heap churn) on large files.
+        let typing = ui.input(|i| {
+            i.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Text(_) | egui::Event::Paste(_)
+                )
+            })
+        });
+        let previous_text = if self.settings.auto_close && typing {
             Some(text.clone())
         } else {
             None
@@ -6826,6 +6937,31 @@ impl KodemoApp {
                                 self.highlight_cache = cache;
                                 edited = output.response.changed();
                                 editor_focused = output.response.has_focus();
+                                // Selecting with the mouse past the top or bottom
+                                // edge scrolls the view, so a drag can reach text
+                                // outside the visible area. Speed ramps with how
+                                // far past the edge the pointer is.
+                                if output.response.dragged() {
+                                    if let Some(pointer) = ui.ctx().pointer_interact_pos() {
+                                        let clip = output.text_clip_rect;
+                                        let edge = 18.0;
+                                        let speed = if pointer.y < clip.top() + edge {
+                                            let over = ((clip.top() + edge - pointer.y) / edge)
+                                                .clamp(0.0, 1.0);
+                                            8.0 + over * 18.0
+                                        } else if pointer.y > clip.bottom() - edge {
+                                            let over = ((pointer.y - (clip.bottom() - edge)) / edge)
+                                                .clamp(0.0, 1.0);
+                                            -(8.0 + over * 18.0)
+                                        } else {
+                                            0.0
+                                        };
+                                        if speed != 0.0 {
+                                            ui.scroll_with_delta(Vec2::new(0.0, speed));
+                                            ui.ctx().request_repaint();
+                                        }
+                                    }
+                                }
                                 let menu_response = output.response.clone();
                                 menu_response.context_menu(|ui| {
                                     ui.set_min_width(170.0);
@@ -7367,40 +7503,111 @@ impl KodemoApp {
                         .color(palette.fg_muted),
                 );
             }
-            ui.add_space(12.0);
+            ui.add_space(10.0);
             if !recent_files.is_empty() || !recent_folders.is_empty() {
+                // Centre the whole recent group: measure the widest row and
+                // the heading pair, then draw both inside one centred block so
+                // the section lines up with the centred start-page hero
+                // instead of hugging the window edge.
+                let row_font = FontId::proportional(11.0);
+                let mut block_width: f32 = 0.0;
+                for file in recent_files.iter().take(6) {
+                    let path = PathBuf::from(file);
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(file);
+                    let row = format!("{}  {}", name, util::shorten_path(&path, 44));
+                    block_width = block_width.max(
+                        ui.painter()
+                            .layout_no_wrap(row, row_font.clone(), palette.fg_muted)
+                            .size()
+                            .x
+                            + 22.0,
+                    );
+                }
+                for folder in recent_folders.iter().take(4) {
+                    let path = PathBuf::from(folder);
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(folder);
+                    let row = format!("{}  {}", name, util::shorten_path(&path, 44));
+                    block_width = block_width.max(
+                        ui.painter()
+                            .layout_no_wrap(row, row_font.clone(), palette.fg_faint)
+                            .size()
+                            .x
+                            + 22.0,
+                    );
+                }
+                let block_width = block_width.min(ui.available_width()).max(80.0);
+                let block_left = ((ui.available_width() - block_width) * 0.5).max(0.0);
+                let recent_label = t(lang, "Recent", "Recentes");
+                let close_label = t(lang, "Close All", "Fechar tudo");
+                let header_width = ui
+                    .painter()
+                    .layout_no_wrap(
+                        recent_label.to_owned(),
+                        FontId::proportional(10.0),
+                        palette.fg_faint,
+                    )
+                    .size()
+                    .x
+                    + 8.0
+                    + ui
+                        .painter()
+                        .layout_no_wrap(
+                            close_label.to_owned(),
+                            FontId::proportional(10.0),
+                            palette.fg_faint,
+                        )
+                        .size()
+                        .x;
+                let header_left = block_left + ((block_width - header_width) * 0.5).max(0.0);
+                // One 16 px row puts "Recent" and "Close All" on the same
+                // baseline; before this the button's own padding made the row
+                // taller and pushed the first entry down.
                 ui.allocate_ui_with_layout(
-                    Vec2::new(ui.available_width(), 18.0),
+                    Vec2::new(ui.available_width(), 16.0),
                     Layout::left_to_right(Align::Center),
                     |ui| {
+                        ui.add_space(header_left);
                         ui.label(
-                            RichText::new(t(lang, "Recent", "Recentes"))
+                            RichText::new(recent_label)
                                 .size(10.0)
                                 .color(palette.fg_faint),
                         );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(t(lang, "Close All", "Fechar tudo"))
-                                            .size(9.8)
-                                            .color(palette.fg_faint),
-                                    )
-                                    .frame(false),
+                        // Keep the action next to the heading instead of
+                        // parking it at the far edge of a wide window. It is a
+                        // label rather than a framed button so both texts use
+                        // the same font metrics and share one baseline; the
+                        // button's padding used to sit it a pixel or two low.
+                        ui.add_space(8.0);
+                        if ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(close_label)
+                                        .size(10.0)
+                                        .color(palette.fg_faint),
                                 )
-                                .on_hover_text(t(
-                                    lang,
-                                    "Forget every recent file and folder",
-                                    "Esquecer todos os arquivos e pastas recentes",
-                                ))
-                                .clicked()
-                            {
-                                command = Some(Command::ClearRecent);
-                            }
-                        });
+                                .sense(Sense::click()),
+                            )
+                            .on_hover_text(t(
+                                lang,
+                                "Forget every recent file and folder",
+                                "Esquecer todos os arquivos e pastas recentes",
+                            ))
+                            .clicked()
+                        {
+                            command = Some(Command::ClearRecent);
+                        }
                     },
                 );
-                ui.add_space(2.0);
+                ui.add_space(4.0);
+                // Keep the list tight: a 1 px gap between 17 px rows reads as
+                // one group instead of a stack of floating entries.
+                ui.spacing_mut().item_spacing = Vec2::new(2.0, 1.0);
                 for file in recent_files.iter().take(6) {
                     let path = PathBuf::from(file);
                     let name = path
@@ -7409,28 +7616,55 @@ impl KodemoApp {
                         .unwrap_or(file)
                         .to_owned();
                     ui.allocate_ui_with_layout(
-                        Vec2::new(ui.available_width(), 20.0),
+                        Vec2::new(ui.available_width(), 17.0),
                         Layout::left_to_right(Align::Center),
                         |ui| {
+                            // Keep the remove control right next to the name:
+                            // the default 8 px item gap plus an extra spacer made
+                            // the row look like two unrelated widgets.
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            ui.add_space(block_left);
                             let row = format!(
                                 "{}  {}",
                                 name,
                                 util::shorten_path(&path, 44)
                             );
-                            if ui
-                                .add(
-                                    egui::Label::new(
-                                        RichText::new(row)
-                                            .size(11.0)
-                                            .color(palette.fg_muted),
-                                    )
-                                    .sense(Sense::click()),
+                            // Size the clickable label to its text instead of
+                            // the full row, so the remove button stays beside
+                            // the name and long paths truncate instead.
+                            let color = palette.fg_muted;
+                            let text_width = ui
+                                .painter()
+                                .layout_no_wrap(
+                                    row.clone(),
+                                    FontId::proportional(11.0),
+                                    color,
                                 )
-                                .clicked()
-                            {
+                                .size()
+                                .x;
+                            let width = text_width
+                                .min((ui.available_width() - 22.0).max(40.0));
+                            let clicked = ui
+                                .allocate_ui_with_layout(
+                                    Vec2::new(width, 17.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(row)
+                                                    .size(11.0)
+                                                    .color(color),
+                                            )
+                                            .truncate()
+                                            .sense(Sense::click()),
+                                        )
+                                        .clicked()
+                                    },
+                                )
+                                .inner;
+                            if clicked {
                                 open = Some(path.clone());
                             }
-                            ui.add_space(2.0);
                             if small_icon_button(
                                 ui,
                                 Icon::Close,
@@ -7452,28 +7686,49 @@ impl KodemoApp {
                         .unwrap_or(folder)
                         .to_owned();
                     ui.allocate_ui_with_layout(
-                        Vec2::new(ui.available_width(), 20.0),
+                        Vec2::new(ui.available_width(), 17.0),
                         Layout::left_to_right(Align::Center),
                         |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            ui.add_space(block_left);
                             let row = format!(
                                 "{}  {}",
                                 name,
                                 util::shorten_path(&path, 44)
                             );
-                            if ui
-                                .add(
-                                    egui::Label::new(
-                                        RichText::new(row)
-                                            .size(11.0)
-                                            .color(palette.fg_faint),
-                                    )
-                                    .sense(Sense::click()),
+                            let color = palette.fg_faint;
+                            let text_width = ui
+                                .painter()
+                                .layout_no_wrap(
+                                    row.clone(),
+                                    FontId::proportional(11.0),
+                                    color,
                                 )
-                                .clicked()
-                            {
+                                .size()
+                                .x;
+                            let width = text_width
+                                .min((ui.available_width() - 22.0).max(40.0));
+                            let clicked = ui
+                                .allocate_ui_with_layout(
+                                    Vec2::new(width, 17.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(row)
+                                                    .size(11.0)
+                                                    .color(color),
+                                            )
+                                            .truncate()
+                                            .sense(Sense::click()),
+                                        )
+                                        .clicked()
+                                    },
+                                )
+                                .inner;
+                            if clicked {
                                 command = Some(Command::OpenRecentFolder(folder.clone()));
                             }
-                            ui.add_space(2.0);
                             if small_icon_button(
                                 ui,
                                 Icon::Close,
@@ -7862,8 +8117,28 @@ impl KodemoApp {
 }
 
 impl KodemoApp {
+    fn set_prompt(&mut self, prompt: PromptDialog) {
+        self.prompt_fading = false;
+        self.prompt = Some(prompt);
+    }
+
+    fn set_confirm(&mut self, dialog: ConfirmDialog) {
+        self.confirm_fading = false;
+        self.confirm = Some(dialog);
+    }
+
     fn show_prompt(&mut self, ctx: &egui::Context) {
         if self.prompt.is_none() {
+            return;
+        }
+        let alpha = self.popup_alpha(
+            ctx,
+            Id::new("kodemo-prompt-dialog"),
+            !self.prompt_fading,
+        );
+        if alpha <= 0.001 {
+            self.prompt = None;
+            self.prompt_fading = false;
             return;
         }
         let palette = self.palette.clone();
@@ -7871,9 +8146,13 @@ impl KodemoApp {
         let mut submit = false;
         let mut cancel = false;
         let modal = Modal::new(Id::new("kodemo-prompt-dialog"))
-            .frame(modal_frame(&palette))
-            .backdrop_color(Color32::from_black_alpha(110))
+            .frame(modal_frame_faded(&palette, alpha))
+            .backdrop_color(Color32::from_black_alpha((110.0 * alpha) as u8))
             .show(ctx, |ui| {
+                ui.set_opacity(alpha);
+                if self.prompt_fading {
+                    ui.disable();
+                }
                 ui.set_width(430.0);
                 let Some(prompt) = self.prompt.as_mut() else {
                     return;
@@ -7965,9 +8244,10 @@ impl KodemoApp {
             cancel = true;
         }
         if cancel {
-            self.prompt = None;
-        } else if submit {
-            if let Some(prompt) = self.prompt.take() {
+            self.prompt_fading = true;
+        } else if submit && !self.prompt_fading {
+            if let Some(prompt) = self.prompt.clone() {
+                self.prompt_fading = true;
                 self.submit_prompt(prompt);
             }
         }
@@ -7997,6 +8277,7 @@ impl KodemoApp {
             return;
         }
         crate::sound::play(crate::sound::Sound::Error);
+        self.missing_tool_fading = false;
         self.missing_tool = Some(MissingTool { tools });
     }
 
@@ -8004,14 +8285,28 @@ impl KodemoApp {
         let Some(missing) = self.missing_tool.as_ref() else {
             return;
         };
+        let alpha = self.popup_alpha(
+            ctx,
+            Id::new("kodemo-missing-tool"),
+            !self.missing_tool_fading,
+        );
+        if alpha <= 0.001 {
+            self.missing_tool = None;
+            self.missing_tool_fading = false;
+            return;
+        }
         let palette = self.palette.clone();
         let lang = self.lang();
         let mut install = false;
         let mut cancel = false;
         Modal::new(Id::new("kodemo-missing-tool"))
-            .frame(modal_frame(&palette))
-            .backdrop_color(Color32::from_black_alpha(120))
+            .frame(modal_frame_faded(&palette, alpha))
+            .backdrop_color(Color32::from_black_alpha((120.0 * alpha) as u8))
             .show(ctx, |ui| {
+                ui.set_opacity(alpha);
+                if self.missing_tool_fading {
+                    ui.disable();
+                }
                 ui.set_width(390.0);
                 ui.label(
                     RichText::new(t(lang, "Missing dependency", "Dependência ausente"))
@@ -8086,9 +8381,9 @@ impl KodemoApp {
             self.show_panel = true;
             self.panel_tab = PanelTab::Terminal;
             self.terminal.run_command(command);
-            self.missing_tool = None;
+            self.missing_tool_fading = true;
         } else if cancel {
-            self.missing_tool = None;
+            self.missing_tool_fading = true;
         }
     }
 
@@ -8096,6 +8391,16 @@ impl KodemoApp {
         let Some(dialog) = &self.confirm else {
             return;
         };
+        let alpha = self.popup_alpha(
+            ctx,
+            Id::new("kodemo-confirm-dialog"),
+            !self.confirm_fading,
+        );
+        if alpha <= 0.001 {
+            self.confirm = None;
+            self.confirm_fading = false;
+            return;
+        }
         let palette = self.palette.clone();
         let lang = self.lang();
         let kind = dialog.kind.clone();
@@ -8103,9 +8408,13 @@ impl KodemoApp {
         let is_delete = matches!(kind, ConfirmKind::Delete(_));
         let mut action = 0u8;
         let modal = Modal::new(Id::new("kodemo-confirm-dialog"))
-            .frame(modal_frame(&palette))
-            .backdrop_color(Color32::from_black_alpha(110))
+            .frame(modal_frame_faded(&palette, alpha))
+            .backdrop_color(Color32::from_black_alpha((110.0 * alpha) as u8))
             .show(ctx, |ui| {
+                ui.set_opacity(alpha);
+                if self.confirm_fading {
+                    ui.disable();
+                }
                 ui.set_width(420.0);
                 ui.horizontal_top(|ui| {
                     icons::draw(
@@ -8304,7 +8613,9 @@ impl KodemoApp {
         if action == 0 {
             return;
         }
-        self.confirm = None;
+        // Keep the dialog data around so it can fade out; it is dropped when
+        // the animation reaches zero in show_confirm.
+        self.confirm_fading = true;
         if action == 3 {
             return;
         }
@@ -8343,7 +8654,12 @@ impl KodemoApp {
     }
 
     fn show_quick_open(&mut self, ctx: &egui::Context) {
-        if !self.quick.open {
+        let alpha = self.popup_alpha(
+            ctx,
+            Id::new("kodemo-quick-open"),
+            self.quick.open,
+        );
+        if alpha <= 0.001 {
             return;
         }
         let palette = self.palette.clone();
@@ -8355,9 +8671,13 @@ impl KodemoApp {
         let mut chosen_file: Option<PathBuf> = None;
         let mut chosen_command: Option<Command> = None;
         let modal = Modal::new(Id::new("kodemo-quick-open"))
-            .frame(modal_frame(&palette))
-            .backdrop_color(Color32::from_black_alpha(100))
+            .frame(modal_frame_faded(&palette, alpha))
+            .backdrop_color(Color32::from_black_alpha((100.0 * alpha) as u8))
             .show(ctx, |ui| {
+                ui.set_opacity(alpha);
+                if !self.quick.open {
+                    ui.disable();
+                }
                 ui.set_width(620.0);
                 let response = ui.add(
                     TextEdit::singleline(&mut self.quick.query)
@@ -8470,7 +8790,10 @@ impl KodemoApp {
                             }
                         }
                     });
-                if ui.input(|i| i.key_pressed(Key::Enter)) && !items.is_empty() {
+                if self.quick.open
+                    && ui.input(|i| i.key_pressed(Key::Enter))
+                    && !items.is_empty()
+                {
                     if let Some((_, _, command, path)) =
                         items.get(self.quick.selected)
                     {
@@ -8495,7 +8818,12 @@ impl KodemoApp {
     }
 
     fn show_settings(&mut self, ctx: &egui::Context) {
-        if !self.settings_open {
+        let alpha = self.popup_alpha(
+            ctx,
+            Id::new("kodemo-settings-dialog"),
+            self.settings_open,
+        );
+        if alpha <= 0.001 {
             return;
         }
         if self.settings_snapshot.is_none() {
@@ -8511,9 +8839,13 @@ impl KodemoApp {
         let mut clear_cache = false;
         let mut reinstall = false;
         let modal = Modal::new(Id::new("kodemo-settings-dialog"))
-            .frame(modal_frame(&palette))
-            .backdrop_color(Color32::from_black_alpha(110))
+            .frame(modal_frame_faded(&palette, alpha))
+            .backdrop_color(Color32::from_black_alpha((110.0 * alpha) as u8))
             .show(ctx, |ui| {
+                ui.set_opacity(alpha);
+                if !self.settings_open {
+                    ui.disable();
+                }
                 ui.set_width(690.0);
                 ui.horizontal(|ui| {
                     icons::draw(
@@ -9150,6 +9482,17 @@ impl KodemoApp {
         };
         if self.docs.get(self.active).map(|doc| doc.id) != Some(state.doc_id) {
             self.color_pick = None;
+            self.color_pick_fading = false;
+            return;
+        }
+        let alpha = self.popup_alpha(
+            ctx,
+            Id::new("kodemo-color-picker"),
+            !self.color_pick_fading,
+        );
+        if alpha <= 0.001 {
+            self.color_pick = None;
+            self.color_pick_fading = false;
             return;
         }
         let palette = self.palette.clone();
@@ -9174,6 +9517,10 @@ impl KodemoApp {
             .fixed_pos(egui::pos2(x, y))
             .constrain(true)
             .show(ctx, |ui| {
+                ui.set_opacity(alpha);
+                if self.color_pick_fading {
+                    ui.disable();
+                }
                 Frame::popup(ctx.style().as_ref())
                     .fill(palette.panel)
                     .stroke(Stroke::new(1.0_f32, palette.border_strong))
@@ -9354,10 +9701,10 @@ impl KodemoApp {
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             close = true;
         }
-        if ctx.input(|i| i.key_pressed(Key::Enter)) {
+        if !self.color_pick_fading && ctx.input(|i| i.key_pressed(Key::Enter)) {
             apply = true;
         }
-        if state.hovered {
+        if state.hovered && !self.color_pick_fading {
             let pointer = ctx.input(|i| i.pointer.hover_pos());
             if !area.response.hovered()
                 && pointer.is_none_or(|point| point.distance(state.anchor) > 52.0)
@@ -9388,16 +9735,23 @@ impl KodemoApp {
                     }
                 }
             }
-            self.color_pick = None;
+            self.color_pick = Some(state);
+            self.color_pick_fading = true;
         } else if close {
-            self.color_pick = None;
+            self.color_pick = Some(state);
+            self.color_pick_fading = true;
         } else {
             self.color_pick = Some(state);
         }
     }
 
     fn show_design_tools(&mut self, ctx: &egui::Context) {
-        if !self.design_open {
+        let alpha = self.popup_alpha(
+            ctx,
+            Id::new("kodemo-design-tools"),
+            self.design_open,
+        );
+        if alpha <= 0.001 {
             return;
         }
         let palette = self.palette.clone();
@@ -9407,9 +9761,13 @@ impl KodemoApp {
         let mut copy = false;
         let width = (ctx.screen_rect().width() * 0.9).clamp(300.0, 460.0);
         let modal = Modal::new(Id::new("kodemo-design-tools"))
-            .frame(modal_frame(&palette))
-            .backdrop_color(Color32::from_black_alpha(110))
+            .frame(modal_frame_faded(&palette, alpha))
+            .backdrop_color(Color32::from_black_alpha((110.0 * alpha) as u8))
             .show(ctx, |ui| {
+                ui.set_opacity(alpha);
+                if !self.design_open {
+                    ui.disable();
+                }
                 ui.set_width(width);
                 ui.horizontal(|ui| {
                     ui.label(
@@ -9688,7 +10046,8 @@ impl KodemoApp {
     }
 
     fn show_about(&mut self, ctx: &egui::Context) {
-        if !self.about_open {
+        let alpha = self.popup_alpha(ctx, Id::new("kodemo-about-dialog"), self.about_open);
+        if alpha <= 0.001 {
             return;
         }
         if self.banner.is_none() {
@@ -9699,9 +10058,13 @@ impl KodemoApp {
         let mut close = false;
         let mut help = false;
         let modal = Modal::new(Id::new("kodemo-about-dialog"))
-            .frame(modal_frame(&palette))
-            .backdrop_color(Color32::from_black_alpha(110))
+            .frame(modal_frame_faded(&palette, alpha))
+            .backdrop_color(Color32::from_black_alpha((110.0 * alpha) as u8))
             .show(ctx, |ui| {
+                ui.set_opacity(alpha);
+                if !self.about_open {
+                    ui.disable();
+                }
                 ui.set_width(470.0);
                 if let Some(banner) = self.banner.clone() {
                     // Centered, spanning the dialog width. The aspect ratio
@@ -9873,6 +10236,44 @@ impl KodemoApp {
                         },
                     );
                 });
+                // Creator note, painted rather than typed: the bundled fonts
+                // have no emoji glyphs, so a flag and a heart drawn with the
+                // painter stay crisp where text emoji would show tofu boxes.
+                ui.add_space(4.0);
+                let made_in = t(lang, "Made in Brazil", "Feito no Brasil");
+                let with_love = t(lang, ", with", ", com");
+                let note_font = FontId::proportional(10.6);
+                let text_width = |ui: &Ui, text: &str| {
+                    ui.painter()
+                        .layout_no_wrap(text.to_owned(), note_font.clone(), palette.fg_muted)
+                        .size()
+                        .x
+                };
+                let flag_size = Vec2::new(15.0, 10.5);
+                let heart_size = Vec2::splat(11.0);
+                let note_width = text_width(ui, made_in)
+                    + 3.0
+                    + flag_size.x
+                    + 2.0
+                    + text_width(ui, with_love)
+                    + 3.0
+                    + heart_size.x;
+                ui.horizontal(|ui| {
+                    // The default widget gap would sit between the flag and
+                    // the comma, reading as "Brazil  , with". Gaps are explicit
+                    // here instead.
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space(((ui.available_width() - note_width) * 0.5).max(0.0));
+                    ui.label(RichText::new(made_in).font(note_font.clone()).color(palette.fg_muted));
+                    ui.add_space(3.0);
+                    let (flag_rect, _) = ui.allocate_exact_size(flag_size, Sense::hover());
+                    paint_brazil_flag(ui.painter(), flag_rect);
+                    ui.add_space(2.0);
+                    ui.label(RichText::new(with_love).font(note_font.clone()).color(palette.fg_muted));
+                    ui.add_space(3.0);
+                    let (heart_rect, _) = ui.allocate_exact_size(heart_size, Sense::hover());
+                    paint_heart(ui.painter(), heart_rect.shrink(1.0), palette.error);
+                });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.label(
@@ -9927,7 +10328,8 @@ impl KodemoApp {
     }
 
     fn show_help(&mut self, ctx: &egui::Context) {
-        if !self.help_open {
+        let alpha = self.popup_alpha(ctx, Id::new("kodemo-help-dialog"), self.help_open);
+        if alpha <= 0.001 {
             return;
         }
         let palette = self.palette.clone();
@@ -9969,9 +10371,13 @@ impl KodemoApp {
             ),
         ];
         let modal = Modal::new(Id::new("kodemo-help-dialog"))
-            .frame(modal_frame(&palette))
-            .backdrop_color(Color32::from_black_alpha(110))
+            .frame(modal_frame_faded(&palette, alpha))
+            .backdrop_color(Color32::from_black_alpha((110.0 * alpha) as u8))
             .show(ctx, |ui| {
+                ui.set_opacity(alpha);
+                if !self.help_open {
+                    ui.disable();
+                }
                 ui.set_width(560.0);
                 ui.horizontal(|ui| {
                     ui.label(
@@ -10052,7 +10458,12 @@ impl KodemoApp {
 
 impl KodemoApp {
     fn show_update_popup(&mut self, ctx: &egui::Context) {
-        if self.update_dismissed {
+        let alpha = self.popup_alpha(
+            ctx,
+            Id::new("kodemo-maintenance-popup"),
+            !self.update_dismissed,
+        );
+        if alpha <= 0.001 {
             return;
         }
         let missing = if self.settings.ai_enabled {
@@ -10099,9 +10510,13 @@ impl KodemoApp {
         let mut close = false;
         let mut action = false;
         Modal::new(Id::new("kodemo-maintenance-popup"))
-            .frame(modal_frame(&palette))
-            .backdrop_color(Color32::from_black_alpha(120))
+            .frame(modal_frame_faded(&palette, alpha))
+            .backdrop_color(Color32::from_black_alpha((120.0 * alpha) as u8))
             .show(ctx, |ui| {
+                ui.set_opacity(alpha);
+                if self.update_dismissed {
+                    ui.disable();
+                }
                 ui.set_width(440.0);
                 ui.vertical_centered(|ui| {
                     if let Some(texture) = &self.detective {
@@ -10351,10 +10766,14 @@ fn sidebar_pad(ui: &Ui) -> f32 {
     (ui.available_width() * 0.05).clamp(10.0, 18.0)
 }
 
-fn modal_frame(palette: &ThemePalette) -> Frame {
+/// Modal frame with its fill and border scaled by a fade value. `Ui::set_opacity`
+/// only affects shapes painted after it, so the modal's own background has to be
+/// faded here or the panel would stay opaque until it vanished in one frame.
+fn modal_frame_faded(palette: &ThemePalette, alpha: f32) -> Frame {
+    let a = (alpha.clamp(0.0, 1.0) * 255.0) as u8;
     Frame::NONE
-        .fill(palette.panel)
-        .stroke(Stroke::new(1.0_f32, palette.border_strong))
+        .fill(theme::alpha(palette.panel, a))
+        .stroke(Stroke::new(1.0_f32, theme::alpha(palette.border_strong, a)))
         .corner_radius(10.0)
         .inner_margin(Margin::symmetric(18, 15))
 }
@@ -10859,6 +11278,43 @@ fn small_icon_button(
         1.15,
     );
     response.on_hover_text(tooltip)
+}
+
+/// A tiny Brazilian flag for the About creator note: green field, yellow
+/// lozenge and the blue globe, drawn with primitives so it needs no asset.
+fn paint_brazil_flag(painter: &egui::Painter, rect: egui::Rect) {
+    let rounding = 1.5;
+    painter.rect_filled(rect, rounding, Color32::from_rgb(0x00, 0x9B, 0x3B));
+    let center = rect.center();
+    let half = Vec2::new(rect.width() * 0.42, rect.height() * 0.36);
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(center.x, center.y - half.y),
+            Pos2::new(center.x + half.x, center.y),
+            Pos2::new(center.x, center.y + half.y),
+            Pos2::new(center.x - half.x, center.y),
+        ],
+        Color32::from_rgb(0xFF, 0xDF, 0x00),
+        Stroke::NONE,
+    ));
+    painter.circle_filled(center, rect.height() * 0.19, Color32::from_rgb(0x00, 0x27, 0x76));
+}
+
+/// A small filled heart: two lobes plus a point, no font needed.
+fn paint_heart(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
+    let lobe = rect.width() * 0.27;
+    let top = rect.top() + lobe;
+    painter.circle_filled(Pos2::new(rect.left() + lobe, top), lobe, color);
+    painter.circle_filled(Pos2::new(rect.right() - lobe, top), lobe, color);
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(rect.left() + rect.width() * 0.06, top + lobe * 0.25),
+            Pos2::new(rect.right() - rect.width() * 0.06, top + lobe * 0.25),
+            Pos2::new(rect.center().x, rect.bottom()),
+        ],
+        color,
+        Stroke::NONE,
+    ));
 }
 
 fn result_row(

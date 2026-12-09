@@ -4,11 +4,14 @@
 //! through a channel, so a long build never blocks egui's render loop.
 
 use crate::theme::ThemePalette;
-use eframe::egui::{self, FontId, Key, Modifiers, RichText, ScrollArea, TextEdit, Ui};
+use eframe::egui::{
+    self, Align2, FontId, Key, Modifiers, Pos2, Rect, RichText, ScrollArea, TextEdit, Ui, Vec2,
+};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineKind {
@@ -40,6 +43,13 @@ pub struct Terminal {
     rx: Option<Receiver<TermEvent>>,
     has_focus: bool,
     focus_requested: bool,
+    /// Eased scroll offset and its target. The wheel moves the target only;
+    /// every frame steps toward it, so a notch of the wheel glides instead of
+    /// jumping a whole screenful at once.
+    scroll_pos: f32,
+    scroll_target: f32,
+    /// Follow new output until the user scrolls away from the bottom.
+    follow: bool,
 }
 
 impl Terminal {
@@ -54,6 +64,9 @@ impl Terminal {
             rx: None,
             has_focus: false,
             focus_requested: false,
+            scroll_pos: 0.0,
+            scroll_target: 0.0,
+            follow: true,
         };
         terminal.info("Kodemo terminal — commands run locally in the workspace folder.");
         terminal
@@ -68,6 +81,9 @@ impl Terminal {
 
     pub fn clear(&mut self) {
         self.lines.clear();
+        self.scroll_pos = 0.0;
+        self.scroll_target = 0.0;
+        self.follow = true;
     }
 
     pub fn info(&mut self, text: impl Into<String>) {
@@ -204,14 +220,52 @@ impl Terminal {
         // into place; a real zero floor keeps the layout inside the animated
         // height every frame.
         let body_height = (ui.available_height() - input_height - 4.0).max(0.0);
-        ScrollArea::vertical()
+        let row_height = ui
+            .fonts(|fonts| fonts.row_height(&FontId::monospace(12.2)))
+            .max(12.0);
+        let body_rect = Rect::from_min_size(
+            ui.cursor().min,
+            Vec2::new(ui.available_width(), body_height),
+        );
+        let max_offset =
+            (self.lines.len() as f32 * row_height - body_height).max(0.0);
+
+        // Wheel input moves the target, never the view directly.
+        let wheel = ui.input(|i| i.raw_scroll_delta.y);
+        let pointer = ui.ctx().pointer_hover_pos();
+        if wheel != 0.0 && pointer.is_some_and(|pos| body_rect.contains(pos)) {
+            self.follow = false;
+            self.scroll_target = (self.scroll_target - wheel).clamp(0.0, max_offset);
+        }
+        if self.follow {
+            self.scroll_target = max_offset;
+        }
+        self.scroll_target = self.scroll_target.clamp(0.0, max_offset);
+        // Frame-rate independent exponential easing: the remaining distance
+        // shrinks by the same fraction per millisecond on 30 and 144 Hz.
+        let dt = ui
+            .input(|i| i.stable_dt)
+            .clamp(0.001, 0.05) as f32;
+        let step = 1.0 - (-dt * 24.0).exp();
+        let gap = self.scroll_target - self.scroll_pos;
+        if gap.abs() <= 0.4 {
+            self.scroll_pos = self.scroll_target;
+        } else {
+            self.scroll_pos += gap * step;
+            ui.ctx().request_repaint_after(Duration::from_millis(8));
+        }
+        let offset = self.scroll_pos.clamp(0.0, max_offset);
+        let output = ScrollArea::vertical()
             .id_salt("terminal-scroll")
-            .stick_to_bottom(true)
             .max_height(body_height)
+            .vertical_scroll_offset(offset)
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
-                for line in &self.lines {
+            .show_rows(ui, row_height, self.lines.len(), |ui, range| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for index in range {
+                    let Some(line) = self.lines.get(index) else {
+                        continue;
+                    };
                     let color = match line.kind {
                         LineKind::Command => palette.fg,
                         LineKind::Output => palette.fg_muted,
@@ -219,18 +273,40 @@ impl Terminal {
                         LineKind::Info => palette.info,
                         LineKind::Success => palette.success,
                     };
-                    let prefix = match line.kind {
-                        LineKind::Command => "› ",
-                        LineKind::Error => "  ",
-                        _ => "  ",
+                    let prefix = if line.kind == LineKind::Command {
+                        "› "
+                    } else {
+                        "  "
                     };
-                    ui.label(
-                        RichText::new(format!("{prefix}{}", line.text))
-                            .font(FontId::monospace(12.2))
-                            .color(color),
+                    // Painted rows keep a fixed height, which is what lets the
+                    // scroll area lay out thousands of lines by index instead
+                    // of measuring every widget on every frame.
+                    let (rect, _) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), row_height),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter().text(
+                        Pos2::new(rect.left() + 2.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        format!("{prefix}{}", line.text),
+                        FontId::monospace(12.2),
+                        color,
                     );
                 }
             });
+        // Honour a scrollbar drag: the built-in bar moved the area away from
+        // our offset, so adopt its position instead of snapping back. Only
+        // while the button is held, otherwise the area's own wheel handling
+        // would be adopted on top of the eased offset and double the speed.
+        let actual = output.state.offset.y;
+        let dragging_bar = ui.input(|i| i.pointer.primary_down());
+        if !self.follow && dragging_bar && (actual - self.scroll_pos).abs() > 1.5 {
+            self.scroll_pos = actual;
+            self.scroll_target = actual;
+        }
+        if self.scroll_target >= max_offset - 0.5 && max_offset > 0.0 {
+            self.follow = true;
+        }
 
         ui.add_space(2.0);
         ui.horizontal(|ui| {

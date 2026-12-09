@@ -161,7 +161,12 @@ fn main() {
     let options = eframe::NativeOptions {
         viewport,
         vsync: settings.vsync,
+        // No MSAA, depth or stencil buffers: this UI is flat 2D, and asking
+        // for those attachments made some Intel drivers pick a slower config
+        // or fall back to llvmpipe.
         multisampling: 0,
+        depth_buffer: 0,
+        stencil_buffer: 0,
         // Always let glutin pick the best available config. In software mode
         // `LIBGL_ALWAYS_SOFTWARE=1` makes Mesa expose the llvmpipe renderer;
         // requesting `HardwareAcceleration::Off` here would instead require a

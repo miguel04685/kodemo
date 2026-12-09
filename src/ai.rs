@@ -103,6 +103,15 @@ pub struct AiEngine {
     request_start: usize,
     /// The text before the caret on its line when the request was sent.
     request_line: String,
+    /// The text after the caret on its line. A model that echoes the suffix
+    /// would insert code that is already there.
+    request_suffix: String,
+    /// Exact request payload kept for a single retry when the model answers
+    /// with nothing usable (empty text or only repeated lines).
+    request_prompt: Option<String>,
+    request_max_tokens: usize,
+    request_multi_line: bool,
+    retry_used: bool,
     /// Trimmed lines already present in the document for the pending request,
     /// so ghost text adds something new instead of repeating existing code.
     request_seen_lines: std::collections::HashSet<String>,
@@ -156,6 +165,11 @@ impl AiEngine {
             pending_seq: None,
             request_start: 0,
             request_line: String::new(),
+            request_suffix: String::new(),
+            request_prompt: None,
+            request_max_tokens: 0,
+            request_multi_line: false,
+            retry_used: false,
             last_completion: None,
             request_started: None,
             starting_since: None,
@@ -625,36 +639,48 @@ impl AiEngine {
                                 self.status = AiStatus::Ready;
                                 self.last_error = None;
                                 let max_lines = 1 + self.boost as usize * 4;
-                                if let Some(text) = sanitize(&raw, max_lines)
+                                let candidate = sanitize(&raw, max_lines)
                                     .and_then(|text| {
                                         without_existing_lines(&text, &self.request_seen_lines)
                                     })
-                                {
-                                    // A small model sometimes echoes the line
-                                    // already before the caret, or loops on one
-                                    // of the previous lines. Inserting those
-                                    // would duplicate code instead of helping.
-                                    let line = self.request_line.trim_end();
-                                    let echoes_line = !line.is_empty()
-                                        && text.lines().any(|suggested| {
-                                            suggested.trim_end() == line
-                                        });
-                                    // Pressing Esc and asking again at the same
-                                    // caret often produces the same ghost. Do
-                                    // not resurrect a dismissed suggestion.
-                                    let same_as_last = self
-                                        .last_completion
-                                        .as_ref()
-                                        .is_some_and(|(start, previous)| {
-                                            *start == self.request_start && previous == &text
-                                        });
-                                    if !echoes_line && !same_as_last {
-                                        self.last_completion =
-                                            Some((self.request_start, text.clone()));
-                                        self.suggestion = Some(Suggestion {
-                                            text,
-                                            start: self.request_start,
-                                        });
+                                    // Never offer text that is already to the
+                                    // right of the caret, or a repeat of the
+                                    // line being typed.
+                                    .filter(|text| {
+                                        !echoes_suffix(text, &self.request_suffix)
+                                            && !echoes_line(text, &self.request_line)
+                                    });
+                                match candidate {
+                                    Some(text) => {
+                                        // Pressing Esc and asking again at the
+                                        // same caret often produces the same
+                                        // ghost. Do not resurrect it.
+                                        let same_as_last = self
+                                            .last_completion
+                                            .as_ref()
+                                            .is_some_and(|(start, previous)| {
+                                                *start == self.request_start
+                                                    && previous == &text
+                                            });
+                                        if !same_as_last {
+                                            self.last_completion =
+                                                Some((self.request_start, text.clone()));
+                                            self.suggestion = Some(Suggestion {
+                                                text,
+                                                start: self.request_start,
+                                            });
+                                        }
+                                    }
+                                    None => {
+                                        // Empty or all-duplicate answers are
+                                        // common with a 0.5B model. Ask once
+                                        // more before leaving the caret empty;
+                                        // sampling differs between runs even
+                                        // with identical anchors.
+                                        if !self.retry_used {
+                                            self.retry_used = true;
+                                            self.resend_completion();
+                                        }
                                     }
                                 }
                             }
@@ -701,9 +727,12 @@ impl AiEngine {
         // Remember every real statement in the document. A small base model
         // likes to re-emit a neighbouring line; those duplicates are filtered
         // out when the answer arrives.
+        // Whitespace is collapsed before comparing: the model re-emits the
+        // same statement with different indentation often enough that exact
+        // string matching let duplicates through.
         self.request_seen_lines = text
             .lines()
-            .map(|line| line.trim().to_owned())
+            .map(normalize_line)
             .filter(|line| line.len() > 4 && line.chars().any(|ch| ch.is_alphanumeric()))
             .collect();
         let before_cursor: String = text.chars().take(cursor_char).collect();
@@ -735,6 +764,11 @@ impl AiEngine {
         // cache while the user types on the same line.
         let prefix: String = chars[start..cursor_char].iter().collect();
         let suffix: String = chars[cursor_char..end].iter().collect();
+        self.request_suffix = text
+            .chars()
+            .skip(cursor_char)
+            .take_while(|ch| *ch != '\n')
+            .collect();
         let preamble = language_preamble(language).unwrap_or_default();
         let prompt = format!("{FIM_PREFIX}{preamble}{prefix}{FIM_SUFFIX}{suffix}{FIM_MIDDLE}");
         let endpoint = self.endpoint.clone();
@@ -753,12 +787,40 @@ impl AiEngine {
         self.pending_seq = Some(seq);
         self.request_start = cursor_char;
         self.request_started = Some(Instant::now());
+        self.request_prompt = Some(prompt.clone());
+        self.request_max_tokens = max_tokens;
+        self.request_multi_line = multi_line;
+        self.retry_used = false;
         self.starting_since = None;
         self.request_language = Some(language);
         self.status = AiStatus::Thinking;
         let tx = self.tx.clone();
         let _ = thread::Builder::new()
             .name("kodemo-ai-request".to_owned())
+            .spawn(move || {
+                let result =
+                    completion_request(&endpoint, &model, &prompt, max_tokens, multi_line, false);
+                let _ = tx.send(AiEvent::Completion { seq, result });
+            });
+    }
+
+    /// Ask the same FIM prompt again after an empty/duplicate answer.
+    fn resend_completion(&mut self) {
+        let Some(prompt) = self.request_prompt.clone() else {
+            return;
+        };
+        let endpoint = self.endpoint.clone();
+        let model = self.model.clone();
+        let max_tokens = self.request_max_tokens;
+        let multi_line = self.request_multi_line;
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        self.pending_seq = Some(seq);
+        self.request_started = Some(Instant::now());
+        self.status = AiStatus::Thinking;
+        let tx = self.tx.clone();
+        let _ = thread::Builder::new()
+            .name("kodemo-ai-retry".to_owned())
             .spawn(move || {
                 let result =
                     completion_request(&endpoint, &model, &prompt, max_tokens, multi_line, false);
@@ -1210,6 +1272,35 @@ fn language_preamble(language: Language) -> Option<String> {
     ))
 }
 
+/// Collapse runs of whitespace so the same statement compares equal with any
+/// indentation or spacing the model chooses.
+fn normalize_line(line: &str) -> String {
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// True when the suggestion just repeats the text already sitting to the right
+/// of the caret (FIM sometimes echoes the suffix instead of continuing it).
+fn echoes_suffix(text: &str, suffix: &str) -> bool {
+    let suffix = normalize_line(suffix);
+    if suffix.chars().count() < 3 {
+        return false;
+    }
+    let Some(first) = text.lines().map(normalize_line).find(|line| !line.is_empty()) else {
+        return false;
+    };
+    first == suffix || (suffix.len() > 4 && first.starts_with(&suffix))
+}
+
+/// True when any suggested line repeats the line the user is typing on.
+fn echoes_line(text: &str, line: &str) -> bool {
+    let line = normalize_line(line);
+    !line.is_empty()
+        && text
+            .lines()
+            .map(normalize_line)
+            .any(|suggested| suggested == line)
+}
+
 fn sanitize(raw: &str, max_lines: usize) -> Option<String> {
     let mut text = raw.replace("\r\n", "\n").replace('\r', "");
     for marker in [FIM_PREFIX, FIM_SUFFIX, FIM_MIDDLE, "<|fim_pad|>", "<|endoftext|>", "<|file_sep|>"] {
@@ -1242,7 +1333,7 @@ fn sanitize(raw: &str, max_lines: usize) -> Option<String> {
         // short punctuation-only lines, but never echo a whole code statement.
         if trimmed.len() > 4
             && trimmed.chars().any(|ch| ch.is_alphanumeric())
-            && !seen.insert(trimmed.to_owned())
+            && !seen.insert(normalize_line(trimmed))
         {
             continue;
         }
@@ -1274,11 +1365,13 @@ fn without_existing_lines(
     text: &str,
     existing: &std::collections::HashSet<String>,
 ) -> Option<String> {
+    let normalized: std::collections::HashSet<String> =
+        existing.iter().map(|line| normalize_line(line)).collect();
     let mut kept: Vec<&str> = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim();
         let structural = trimmed.len() <= 4 || !trimmed.chars().any(|ch| ch.is_alphanumeric());
-        if structural || !existing.contains(trimmed) {
+        if structural || !normalized.contains(&normalize_line(trimmed)) {
             kept.push(line);
         }
     }
@@ -1657,6 +1750,28 @@ mod tests {
             .expect("keeps the new statement");
         assert_eq!(fresh, "let y = 2;\n}");
         assert!(without_existing_lines("let x = 1;\nprintln!(\"hi\");", &existing).is_none());
+    }
+
+    #[test]
+    fn ghost_text_ignores_different_indentation() {
+        let existing: std::collections::HashSet<String> =
+            ["if ready {", "run();"].into_iter().map(str::to_owned).collect();
+        // Same statements, four spaces of indentation: nothing new to offer.
+        assert!(without_existing_lines("    if ready {\n        run();", &existing).is_none());
+        assert_eq!(
+            without_existing_lines("    if ready {\n    stop();", &existing).unwrap(),
+            "    stop();"
+        );
+    }
+
+    #[test]
+    fn ghost_text_never_echoes_the_caret_line_or_suffix() {
+        assert!(echoes_line("return result;", "  return result;"));
+        assert!(!echoes_line("return other;", "return result;"));
+        assert!(echoes_suffix("if count > 0 {", "if count > 0 {"));
+        assert!(!echoes_suffix("if count > 0 {", ""));
+        // A two-character suffix is too short to judge and is allowed.
+        assert!(!echoes_suffix("x", "x;"));
     }
 
     #[test]
