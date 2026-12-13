@@ -192,7 +192,7 @@ impl SetupApp {
             },
             |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    for lang in [Lang::En, Lang::Pt] {
+                    for lang in [Lang::En, Lang::Pt, Lang::Es] {
                         ui.selectable_value(
                             &mut self.settings.lang,
                             lang,

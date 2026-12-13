@@ -154,7 +154,7 @@ impl Explorer {
                             .color(palette.accent_fg),
                         )
                         .fill(palette.accent)
-                        .corner_radius(3.0),
+                        .corner_radius(ui.style().visuals.widgets.inactive.corner_radius),
                     )
                     .clicked()
                 {
@@ -243,7 +243,7 @@ impl Explorer {
         if is_active || is_selected {
             ui.painter().rect_filled(
                 rect,
-                3.0,
+                ui.style().visuals.widgets.inactive.corner_radius,
                 alpha(palette.accent, if is_active { 52 } else { 32 }),
             );
             if is_active {
@@ -254,7 +254,11 @@ impl Explorer {
                 );
             }
         } else if hovered {
-            ui.painter().rect_filled(rect, 3.0, palette.hover);
+            ui.painter().rect_filled(
+                rect,
+                ui.style().visuals.widgets.inactive.corner_radius,
+                palette.hover,
+            );
         }
 
         let base_x = rect.left() + gutter.max(4.0) + depth as f32 * indent;
@@ -350,7 +354,7 @@ impl Explorer {
                         ui.add_space(3.0);
                         Frame::NONE
                             .fill(palette.editor)
-                            .corner_radius(5.0)
+                            .corner_radius(ui.style().visuals.widgets.inactive.corner_radius)
                             .inner_margin(egui::Margin::symmetric(7, 5))
                             .show(ui, |ui| {
                                 for (index, line) in preview.lines().enumerate() {

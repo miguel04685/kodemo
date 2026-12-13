@@ -241,67 +241,129 @@ fn main() {
     }
 }
 
+/// Truecolor ANSI, or plain text when stdout is redirected.
+fn neon(code: &str, text: &str) -> String {
+    if crate::i18n::ansi_enabled() {
+        format!("{code}{text}{}", crate::i18n::RESET)
+    } else {
+        text.to_owned()
+    }
+}
+
 fn print_help() {
+    use crate::i18n::{NEON_BLUE, NEON_DIM, NEON_GREEN, NEON_PURPLE};
+    let blue = |text: &str| neon(NEON_BLUE, text);
+    let green = |text: &str| neon(NEON_GREEN, text);
+    let purple = |text: &str| neon(NEON_PURPLE, text);
+    let dim = |text: &str| neon(NEON_DIM, text);
+    println!();
     println!(
-        r#"Kodemo {version} — a native Rust IDE for modest machines
-
-Kodemo opens a folder and gives you syntax highlighting, an integrated
-terminal, a live web preview, optional local-AI ghost text and sidebar chat.
-It runs natively on the GPU (with a Mesa software fallback) and keeps every
-model, setting and cache inside your home folder.
-
-USAGE
-  kodemo [FOLDER] [OPTIONS]
-
-ARGUMENTS
-  FOLDER                    Folder to open as the workspace
-
-OPTIONS
-  -h, --help                Show this help and exit
-  -V, --version             Print the version and exit
-      --software            Force Mesa software OpenGL rendering
-      --no-setup            Skip the first-run setup wizard
-      --setup               Open the graphical setup wizard
-      --setup --tui         Run setup in the terminal instead
-      --setup-done          Show the “Your setup is done!” window
-      --apply-setup ...     Save installer choices without prompting
-                            (--theme, --render, --ai, --webkit, --quant,
-                             --font, --instruct)
-      --download-model [q4_0|q4_k_m]
-                            Install the Coder Base model used for ghost text
-      --download-instruct [q4_0|q4_k_m]
-                            Install the Coder Instruct model used by chat
-
-FILES
-  Settings   {config}
-  Models     ~/.local/share/kodemo/models
-  Cache      ~/.cache/kodemo
-
-SHORTCUTS
-  Ctrl+S save              Ctrl+P quick open      Ctrl+Shift+P commands
-  Ctrl+` terminal          F5 reload preview      Tab accept ghost text
-  Ctrl+= / Ctrl+-          Zoom the editor in and out
-
-The system application is installed as Kodemo; the shell command is kodemo."#,
-        version = env!("CARGO_PKG_VERSION"),
-        config = Settings::path().display()
+        "   {}  {}  {}",
+        purple("◆"),
+        green("K O D E M O"),
+        dim(&format!("native IDE · v{}", env!("CARGO_PKG_VERSION")))
+    );
+    println!("   {}", purple("────────────────────────────────────"));
+    println!();
+    println!(
+        "{}",
+        dim("A native Rust IDE for modest machines: syntax highlighting, a terminal,")
+    );
+    println!(
+        "{}",
+        dim("a live web preview, optional local-AI ghost text and sidebar chat.")
+    );
+    println!();
+    println!("  {}", blue("USAGE"));
+    println!("    {} {}", green("kodemo"), dim("[FOLDER] [OPTIONS]"));
+    println!();
+    println!("  {}", blue("ARGUMENTS"));
+    println!(
+        "    {}  {}",
+        green("FOLDER"),
+        dim("Folder to open as the workspace")
+    );
+    println!();
+    println!("  {}", blue("OPTIONS"));
+    for (flag, text) in [
+        ("-h, --help", "Show this help and exit"),
+        ("-V, --version", "Print the version and exit"),
+        ("--software", "Force Mesa software OpenGL rendering"),
+        ("--no-setup", "Skip the first-run setup wizard"),
+        ("--setup", "Open the graphical setup wizard"),
+        ("--setup --tui", "Run setup in the terminal instead"),
+        ("--setup-done", "Show the “Your setup is done!” window"),
+        ("--apply-setup ...", "Save installer choices without prompting"),
+        ("--download-model [q4_0|q4_k_m]", "Install the Coder Base model"),
+        ("--download-instruct [q4_0|q4_k_m]", "Install the Instruct chat model"),
+    ] {
+        println!("    {}{}", green(&format!("{flag:<34}")), dim(text));
+    }
+    println!();
+    println!("  {}", blue("FILES"));
+    println!(
+        "    {}{}",
+        green(&format!("{:<11}", "Settings")),
+        dim(&Settings::path().display().to_string())
+    );
+    println!(
+        "    {}{}",
+        green(&format!("{:<11}", "Models")),
+        dim("~/.local/share/kodemo/models")
+    );
+    println!("    {}{}", green(&format!("{:<11}", "Cache")), dim("~/.cache/kodemo"));
+    println!();
+    println!("  {}", blue("SHORTCUTS"));
+    for (keys, text) in [
+        ("Ctrl+S", "save"),
+        ("Ctrl+P", "quick open"),
+        ("Ctrl+Shift+P", "commands"),
+        ("Ctrl+`", "terminal"),
+        ("F5", "reload preview"),
+        ("Tab", "accept ghost text"),
+        ("Ctrl+Shift+G", "review the whole file"),
+        ("Ctrl+= / Ctrl+-", "zoom the editor"),
+    ] {
+        println!("    {}{}", purple(&format!("{keys:<18}")), dim(text));
+    }
+    println!();
+    println!(
+        "  {}\n",
+        dim("The system application is installed as Kodemo; the shell command is kodemo.")
     );
 }
 
 fn setup_tui() {
     use std::io::{self, Write};
+    use crate::i18n::{NEON_BLUE, NEON_DIM, NEON_GREEN, NEON_PURPLE};
     let mut settings = Settings::load();
-    println!("Kodemo setup (text mode)\n");
+    println!();
+    println!("   {}  {}", neon(NEON_PURPLE, "KODEMO"), neon(NEON_BLUE, "setup (text mode)"));
+    println!();
     let ask = |label: &str, default: &str| -> String {
-        print!("{label} [{default}]: ");
+        print!(
+            "{} {}\n{}",
+            neon(NEON_GREEN, "›"),
+            neon(NEON_BLUE, label),
+            neon(NEON_DIM, &format!("  [{default}]: "))
+        );
         let _ = io::stdout().flush();
         let mut value = String::new();
         let _ = io::stdin().read_line(&mut value);
         let value = value.trim().to_owned();
         if value.is_empty() { default.to_owned() } else { value }
     };
-    let lang = ask("Language / Idioma (en/pt)", if settings.lang.is_pt() { "pt" } else { "en" });
-    settings.lang = if lang.starts_with("pt") { crate::settings::Lang::Pt } else { crate::settings::Lang::En };
+    let lang = ask(
+        "Language / Idioma / Lengua (en/pt/es)",
+        if settings.lang.is_pt() {
+            "pt"
+        } else if settings.lang.is_es() {
+            "es"
+        } else {
+            "en"
+        },
+    );
+    settings.lang = parse_lang(&lang);
     let theme = ask("Theme (Kodemo Dark / Kodemo Light / AMOLED Black)", &settings.theme);
     if crate::theme::theme_names().contains(&theme.as_str()) {
         settings.theme = theme;
@@ -319,7 +381,7 @@ fn setup_tui() {
     let chat = ask("Also install the optional Instruct chat model? (yes/no)", "no");
     let _ = settings.save();
     if settings.ai_enabled {
-        println!("Downloading the code model…");
+        println!("{}", neon(NEON_BLUE, "Downloading the code model…"));
         match ai::download_model_blocking(&settings.ai_model_quant) {
             Ok(path) => {
                 settings.ai_model_path = path.to_string_lossy().to_string();
@@ -329,13 +391,29 @@ fn setup_tui() {
         }
     }
     if chat.starts_with('y') {
-        println!("Downloading the Instruct chat model…");
+        println!("{}", neon(NEON_BLUE, "Downloading the Instruct chat model…"));
         match ai::download_instruct_model_blocking(&settings.ai_model_quant) {
             Ok(_) => {}
             Err(err) => eprintln!("Kodemo: {err}"),
         }
     }
-    println!("Setup saved to {}", Settings::path().display());
+    println!(
+        "\n{} {}",
+        neon(NEON_GREEN, "✔ Setup saved to"),
+        neon(NEON_PURPLE, &Settings::path().display().to_string())
+    );
+}
+
+fn parse_lang(value: &str) -> crate::settings::Lang {
+    use crate::settings::Lang;
+    let value = value.to_ascii_lowercase();
+    if value.starts_with("pt") {
+        Lang::Pt
+    } else if value.starts_with("es") {
+        Lang::Es
+    } else {
+        Lang::En
+    }
 }
 
 fn relaunch_software(args: &[String]) -> bool {
@@ -408,11 +486,7 @@ fn apply_setup(args: &[String]) {
         }
     }
     if let Some(lang) = value("--lang") {
-        settings.lang = if lang.starts_with("pt") {
-            crate::settings::Lang::Pt
-        } else {
-            crate::settings::Lang::En
-        };
+        settings.lang = parse_lang(&lang);
     }
     if let Some(model) = settings.find_code_model() {
         settings.ai_model_path = model.to_string_lossy().to_string();

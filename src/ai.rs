@@ -20,15 +20,15 @@ const FIM_PREFIX: &str = "<|fim_prefix|>";
 const FIM_SUFFIX: &str = "<|fim_suffix|>";
 const FIM_MIDDLE: &str = "<|fim_middle|>";
 const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:8090/completion";
-// Ghost suggestions only need local context. Keeping the prompt small matters
-// a lot on low-end CPUs: prefill is the dominant cost of a request. Once the
-// user accepts a suggestion, the request widens to offer a full block.
-const MAX_PREFIX_CHARS: usize = 160;
-const MAX_SUFFIX_CHARS: usize = 64;
-/// Three previous lines give the model enough structure to infer indentation
-/// and naming. The anchor sits on a line boundary, so llama.cpp's prompt cache
-/// makes this extra context almost free after the first request.
-const CONTEXT_LINES: usize = 3;
+// Ghost suggestions read the file from its first line, as far back as the
+// compact budget allows. A short file is sent in full, which costs almost
+// nothing after the first request: llama.cpp caches the prompt, and the part
+// before the caret is byte-identical between keystrokes. Naming, imports and
+// existing helpers are then visible to the model, so it stops inventing
+// functions that are already in the file. Prefill dominates the wait on a
+// modest CPU, so a long file gets a line-aligned window instead of everything;
+// the whole-file read lives in the explicit review path.
+const MAX_SUFFIX_CHARS: usize = 96;
 /// Accepted suggestions make the next request grow by this many lines and
 /// tokens, up to `MAX_BOOST` steps.
 const MAX_BOOST: u8 = 3;
@@ -38,6 +38,22 @@ pub struct Suggestion {
     pub text: String,
     /// Character index in the document where this suggestion starts.
     pub start: usize,
+}
+
+/// One proposed change to a line other than the caret's line.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileEdit {
+    /// Zero-based line index in the document.
+    pub line: usize,
+    /// Replacement text for the whole line. `None` deletes the line.
+    pub text: Option<String>,
+}
+
+/// A whole-file ghost review: the model reads every line and proposes
+/// insertions and deletions, not just a continuation of the caret line.
+#[derive(Clone, Debug, Default)]
+pub struct FileReview {
+    pub edits: Vec<FileEdit>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -76,6 +92,7 @@ enum AiEvent {
     ModelDownloaded(Result<PathBuf, String>),
     Completion { seq: u64, result: Result<String, String> },
     Chat { seq: u64, result: Result<String, String> },
+    FileReview { seq: u64, result: Result<String, String> },
     ChatReady,
     ChatFailed(String),
 }
@@ -83,6 +100,7 @@ enum AiEvent {
 pub struct AiEngine {
     pub status: AiStatus,
     pub suggestion: Option<Suggestion>,
+    pub file_review: Option<FileReview>,
     pub last_error: Option<String>,
     pub server_log: PathBuf,
     enabled: bool,
@@ -100,12 +118,20 @@ pub struct AiEngine {
     rx: Receiver<AiEvent>,
     next_seq: u64,
     pending_seq: Option<u64>,
+    review_seq: Option<u64>,
+    /// The exact lines a review was asked about, so a reported replacement
+    /// can be checked against the line it claims to fix.
+    review_source: Vec<String>,
     request_start: usize,
     /// The text before the caret on its line when the request was sent.
     request_line: String,
     /// The text after the caret on its line. A model that echoes the suffix
     /// would insert code that is already there.
     request_suffix: String,
+    /// Bracket depth at the caret when the request was sent. A suggestion
+    /// that closes more blocks than the file opened is unusable, so it is
+    /// dropped before it ever reaches the editor.
+    request_open: [i32; 3],
     /// Exact request payload kept for a single retry when the model answers
     /// with nothing usable (empty text or only repeated lines).
     request_prompt: Option<String>,
@@ -127,10 +153,18 @@ pub struct AiEngine {
     /// How many suggestions in a row the user accepted. Each step asks the
     /// model for a longer block, so accepting one line invites the next few.
     boost: u8,
-    chat_pending: Option<u64>,
+    /// The one chat request in flight, with the consumer its answer belongs
+    /// to. The Instruct server answers one request at a time, so chat and
+    /// review share this slot instead of racing for the same field.
+    chat_pending: Option<(u64, ChatKind)>,
     chat_result: Option<Result<String, String>>,
     review_result: Option<Result<String, String>>,
-    review_pending: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ChatKind {
+    Chat,
+    Review,
 }
 
 impl Drop for AiEngine {
@@ -146,6 +180,7 @@ impl AiEngine {
         let mut engine = Self {
             status: AiStatus::Off,
             suggestion: None,
+            file_review: None,
             last_error: None,
             server_log: cache_path(),
             enabled: settings.ai_enabled,
@@ -163,9 +198,12 @@ impl AiEngine {
             rx,
             next_seq: 1,
             pending_seq: None,
+            review_seq: None,
+            review_source: Vec::new(),
             request_start: 0,
             request_line: String::new(),
             request_suffix: String::new(),
+            request_open: [0; 3],
             request_prompt: None,
             request_max_tokens: 0,
             request_multi_line: false,
@@ -182,7 +220,6 @@ impl AiEngine {
             chat_pending: None,
             chat_result: None,
             review_result: None,
-            review_pending: false,
         };
         engine.configure(settings);
         engine
@@ -499,27 +536,7 @@ impl AiEngine {
         max_tokens: usize,
         settings: &Settings,
     ) -> bool {
-        if !self.enabled || self.chat_status.is_busy() {
-            return false;
-        }
-        if !self.chat_ready() {
-            self.ensure_chat_server(settings);
-            return false;
-        }
-        self.chat_result = None;
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1).max(1);
-        self.chat_pending = Some(seq);
-        let endpoint = self.chat_endpoint.clone();
-        let model = self.chat_model.clone();
-        let tx = self.tx.clone();
-        let _ = thread::Builder::new()
-            .name("kodemo-ai-chat".to_owned())
-            .spawn(move || {
-                let result = completion_request(&endpoint, &model, &prompt, max_tokens, true, true);
-                let _ = tx.send(AiEvent::Chat { seq, result });
-            });
-        true
+        self.dispatch_chat(prompt, max_tokens, settings, ChatKind::Chat)
     }
 
     /// Ask for a code review; the response is surfaced as diagnostics instead
@@ -530,12 +547,45 @@ impl AiEngine {
         max_tokens: usize,
         settings: &Settings,
     ) -> bool {
-        if self.request_chat(prompt, max_tokens, settings) {
-            self.review_pending = true;
-            true
-        } else {
-            false
+        self.dispatch_chat(prompt, max_tokens, settings, ChatKind::Review)
+    }
+
+    fn dispatch_chat(
+        &mut self,
+        prompt: String,
+        max_tokens: usize,
+        settings: &Settings,
+        kind: ChatKind,
+    ) -> bool {
+        if !self.enabled || self.chat_status.is_busy() {
+            return false;
         }
+        // One answer at a time: starting a second request here would drop the
+        // first one, which leaves the chat UI waiting forever.
+        if self.chat_pending.is_some() {
+            return false;
+        }
+        if !self.chat_ready() {
+            self.ensure_chat_server(settings);
+            return false;
+        }
+        match kind {
+            ChatKind::Chat => self.chat_result = None,
+            ChatKind::Review => self.review_result = None,
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        self.chat_pending = Some((seq, kind));
+        let endpoint = self.chat_endpoint.clone();
+        let model = self.chat_model.clone();
+        let tx = self.tx.clone();
+        let _ = thread::Builder::new()
+            .name("kodemo-ai-chat".to_owned())
+            .spawn(move || {
+                let result = completion_request(&endpoint, &model, &prompt, max_tokens, true, true, false);
+                let _ = tx.send(AiEvent::Chat { seq, result });
+            });
+        true
     }
 
     pub fn take_chat(&mut self) -> Option<Result<String, String>> {
@@ -548,9 +598,30 @@ impl AiEngine {
 
     pub fn invalidate(&mut self) {
         self.suggestion = None;
-        self.pending_seq = None;
-        self.request_started = None;
-        if self.status == AiStatus::Thinking {
+        // A visible review survives ghost scheduling; it is dropped by an
+        // actual edit (see `cancel_review`) or by accepting/dismissing it.
+        // A request already inside llama-server cannot be cancelled, and
+        // llama.cpp serves one completion at a time. Dropping `pending_seq`
+        // here made every keystroke queue another job behind the first one, so
+        // the newest hint always waited for stale work. Keeping it means at
+        // most one request is ever in flight: the answer arrives, the app sees
+        // the caret moved, and asks once for the new position.
+        // Stay in `Thinking` while a request is really in flight, so the app
+        // keeps repainting and picks the answer up as soon as it lands.
+        if self.pending_seq.is_none() && self.status == AiStatus::Thinking {
+            self.status = AiStatus::Ready;
+        }
+    }
+
+    /// The document changed, so a pending or visible whole-file review no
+    /// longer describes it. The model's answer, if one still arrives, is
+    /// ignored because its sequence was dropped.
+    pub fn cancel_review(&mut self) {
+        self.file_review = None;
+        self.review_seq = None;
+        // Nothing will be received for that sequence any more, so the busy
+        // status it set would otherwise spin forever.
+        if self.pending_seq.is_none() && self.status == AiStatus::Thinking {
             self.status = AiStatus::Ready;
         }
     }
@@ -572,12 +643,30 @@ impl AiEngine {
         self.boost = self.boost.max(1);
     }
 
-    fn context_lines(&self) -> usize {
-        CONTEXT_LINES + self.boost as usize * 2
+    /// Inline context budget. Prefill dominates the wait on modest CPUs: a
+    /// 0.5B model measured about 13 tokens/s on two old cores, so every
+    /// extra token of prompt costs ~75 ms on the first request for a file.
+    /// A compact window keeps the first hint quick, and the byte-identical
+    /// start lets llama.cpp serve later keystrokes from its prompt cache.
+    /// The whole-file read lives in the review path, where the user has
+    /// explicitly asked for it.
+    fn prefix_budget(&self, settings: &Settings) -> usize {
+        let window = if self.boost == 0 { 240 } else { 480 };
+        // Never ask for more than the context can hold alongside the answer.
+        let room = (settings.ai_context_size().saturating_sub(256)) * 3;
+        window.min(room.max(160))
     }
 
-    fn prefix_budget(&self) -> usize {
-        (MAX_PREFIX_CHARS + self.boost as usize * 160).min(640)
+    /// Tokens the suggestion may use: one line normally, a block after an
+    /// accepted hint. Never let it eat the space reserved for the prompt.
+    fn token_budget(&self, settings: &Settings) -> usize {
+        let room = settings.ai_context_size().saturating_sub(320);
+        let wanted = if self.boost == 0 {
+            self.max_tokens.clamp(12, 20)
+        } else {
+            (self.max_tokens.max(64) + self.boost as usize * 32).min(240)
+        };
+        wanted.min(room.max(32))
     }
 
     pub fn tick(&mut self) {
@@ -618,16 +707,39 @@ impl AiEngine {
                     self.stop_chat_server();
                 }
                 Ok(AiEvent::Chat { seq, result }) => {
-                    if self.chat_pending == Some(seq) || self.chat_pending.is_none() {
-                        self.chat_pending = None;
-                        if self.review_pending {
-                            self.review_result = Some(result);
-                        } else {
-                            self.chat_result = Some(result);
+                    // Only the request that is still wanted is delivered; an
+                    // answer for a cancelled or replaced one is dropped.
+                    if let Some((pending, kind)) = self.chat_pending {
+                        if pending == seq {
+                            self.chat_pending = None;
+                            match kind {
+                                ChatKind::Chat => self.chat_result = Some(result),
+                                ChatKind::Review => self.review_result = Some(result),
+                            }
                         }
-                        self.review_pending = false;
                     }
                     self.last_activity = Instant::now();
+                }
+                Ok(AiEvent::FileReview { seq, result }) => {
+                    if self.review_seq == Some(seq) {
+                        self.review_seq = None;
+                        self.last_activity = Instant::now();
+                        match result {
+                            Ok(raw) => {
+                                let edits = parse_file_edits(&raw, &self.review_source);
+                                self.file_review = Some(FileReview { edits });
+                                self.last_error = None;
+                                if self.status == AiStatus::Thinking {
+                                    self.status = AiStatus::Ready;
+                                }
+                            }
+                            Err(err) => {
+                                self.file_review = Some(FileReview::default());
+                                self.status = AiStatus::Unavailable(err.clone());
+                                self.last_error = Some(err);
+                            }
+                        }
+                    }
                 }
                 Ok(AiEvent::Completion { seq, result }) => {
                     if self.pending_seq == Some(seq) {
@@ -649,6 +761,23 @@ impl AiEngine {
                                     .filter(|text| {
                                         !echoes_suffix(text, &self.request_suffix)
                                             && !echoes_line(text, &self.request_line)
+                                    })
+                                    // A senior review of the answer itself: no
+                                    // English sentences where code belongs,
+                                    // and no blocks closed that were never
+                                    // opened at the caret.
+                                    .filter(|text| !looks_like_prose(text))
+                                    .filter(|text| {
+                                        !closes_too_many(text, &self.request_open)
+                                    })
+                                    // A lone letter is the model trailing off,
+                                    // not a completion: it appears on mid-line
+                                    // carets where the template offers no room.
+                                    .filter(|text| {
+                                        text.chars()
+                                            .filter(|ch| ch.is_alphanumeric())
+                                            .count()
+                                            >= 2
                                     });
                                 match candidate {
                                     Some(text) => {
@@ -708,7 +837,10 @@ impl AiEngine {
         language: Language,
         settings: &Settings,
     ) {
-        if !self.enabled || self.pending_seq.is_some() {
+        // One model serves both jobs. A review is a foreground action the user
+        // asked for, so inline hints wait instead of queueing behind it and
+        // stealing its context.
+        if !self.enabled || self.pending_seq.is_some() || self.review_seq.is_some() {
             return;
         }
         // The idle watchdog stops llama-server to free its model. The first
@@ -757,12 +889,12 @@ impl AiEngine {
         let chars: Vec<char> = text.chars().collect();
         let cursor_char = cursor_char.min(chars.len());
         self.request_line = line_prefix.trim_end().to_owned();
-        let start = prefix_start(&chars, cursor_char, self.context_lines(), self.prefix_budget());
+        self.request_open = bracket_depth(&chars[..cursor_char]);
         let suffix_budget = MAX_SUFFIX_CHARS + self.boost as usize * 120;
         let end = (cursor_char + suffix_budget).min(chars.len());
-        // Starting at a stable line boundary lets llama.cpp reuse its prompt
-        // cache while the user types on the same line.
-        let prefix: String = chars[start..cursor_char].iter().collect();
+        // The model reads the file from line one, so llama.cpp can reuse its
+        // prompt cache across keystrokes instead of re-reading a new window.
+        let prefix = file_prefix(&chars, cursor_char, self.prefix_budget(settings));
         let suffix: String = chars[cursor_char..end].iter().collect();
         self.request_suffix = text
             .chars()
@@ -776,11 +908,7 @@ impl AiEngine {
         // One line of ghost text never needs dozens of tokens, and stopping
         // early keeps the editor responsive on slow machines. After an
         // accepted suggestion the budget grows so a whole block can arrive.
-        let max_tokens = if self.boost == 0 {
-            self.max_tokens.clamp(12, 20)
-        } else {
-            (self.max_tokens.max(64) + self.boost as usize * 32).min(240)
-        };
+        let max_tokens = self.token_budget(settings);
         let multi_line = self.boost > 0;
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1).max(1);
@@ -799,9 +927,97 @@ impl AiEngine {
             .name("kodemo-ai-request".to_owned())
             .spawn(move || {
                 let result =
-                    completion_request(&endpoint, &model, &prompt, max_tokens, multi_line, false);
+                    completion_request(&endpoint, &model, &prompt, max_tokens, multi_line, false, false);
                 let _ = tx.send(AiEvent::Completion { seq, result });
             });
+    }
+
+    /// Whole-file ghost review: send every line to the local model and ask
+    /// for a short list of edits on any line, not only at the caret. The
+    /// answer is parsed into insert/replace/delete operations that the editor
+    /// previews as ghost rows and applies only after an explicit accept.
+    pub fn request_file_review(
+        &mut self,
+        text: &str,
+        language: Language,
+        settings: &Settings,
+    ) -> bool {
+        if !self.enabled || self.review_seq.is_some() {
+            return false;
+        }
+        let needs_server = self.server.is_none()
+            && self.auto_start
+            && self.status == AiStatus::Off
+            && self.endpoint.contains("127.0.0.1");
+        if needs_server {
+            self.configure(settings);
+            if self.server.is_some() {
+                return false;
+            }
+        }
+        let lines: Vec<&str> = text.lines().collect();
+        if lines.is_empty() {
+            return false;
+        }
+        // Read the whole file, not an arbitrary head of it. Only the model's
+        // context limits cut the excerpt, and then as little as possible is
+        // left out; every line keeps its real number so every reported line
+        // still points at the right place.
+        let budget = (settings.ai_context_size().saturating_sub(700) * 3).max(1200);
+        let mut body = String::new();
+        let mut shown = 0usize;
+        for (index, line) in lines.iter().enumerate() {
+            let numbered = format!("{:>4}: {line}\n", index + 1);
+            if body.len() + numbered.len() > budget {
+                break;
+            }
+            body.push_str(&numbered);
+            shown += 1;
+        }
+        let language_hint = language_preamble(language).unwrap_or_default();
+        let total = lines.len();
+        let excerpt = if shown < total {
+            format!("The file has {total} lines; the first {shown} are numbered below.")
+        } else {
+            format!("The file has {total} lines and all of them are numbered below.")
+        };
+        let prompt = format!(
+            "You are a senior {language_hint_name} engineer reviewing one complete file before a \
+             release. Read every numbered line first.\n\
+             Report only defects you can prove from the code: a crash, a panic or unwrap that can \
+             fail, a division or index without a guard, an unhandled error, a wrong API use, an \
+             off-by-one, dead or duplicated code.\n\
+             For each defect write the corrected line exactly as it belongs in the file, same \
+             indentation, ready to paste. A correction must keep the code doing its job; use DELETE \
+             only for code that can never run.\n\
+             One entry per line, no other text:\n\
+             12: let total = items.len();\n\
+             40: DELETE\n\
+             Rules: 1-based numbers below; at most 6 entries, worst defect first; never rewrite a \
+             line that is already correct; no markdown, no bullets, no explanations, no summary.\n\
+             {excerpt}\n\
+             {language_hint}{body}",
+            language_hint_name = language.display(),
+        );
+        let endpoint = self.endpoint.clone();
+        let model = self.model.clone();
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        self.review_seq = Some(seq);
+        self.file_review = None;
+        self.status = AiStatus::Thinking;
+        self.last_error = None;
+        self.review_source = lines.iter().map(|line| (*line).to_owned()).collect();
+        let tx = self.tx.clone();
+        let _ = thread::Builder::new()
+            .name("kodemo-ai-review".to_owned())
+            .spawn(move || {
+                // A review answer is a handful of lines; 220 tokens is plenty
+                // for six corrected lines and keeps the wait short.
+                let result = completion_request(&endpoint, &model, &prompt, 220, true, false, true);
+                let _ = tx.send(AiEvent::FileReview { seq, result });
+            });
+        true
     }
 
     /// Ask the same FIM prompt again after an empty/duplicate answer.
@@ -823,7 +1039,7 @@ impl AiEngine {
             .name("kodemo-ai-retry".to_owned())
             .spawn(move || {
                 let result =
-                    completion_request(&endpoint, &model, &prompt, max_tokens, multi_line, false);
+                    completion_request(&endpoint, &model, &prompt, max_tokens, multi_line, false, false);
                 let _ = tx.send(AiEvent::Completion { seq, result });
             });
     }
@@ -1119,12 +1335,25 @@ fn completion_request(
     max_tokens: usize,
     multi_line: bool,
     chat: bool,
+    precise: bool,
 ) -> Result<String, String> {
     let target = Endpoint::parse(endpoint)?;
     // A single-line hint stops at the newline. A boosted request lets the
-    // model finish the block, so only the FIM markers terminate it.
+    // model finish the block, so only the FIM markers terminate it. A review
+    // also stops at the first blank line: the entry list is over by then, and
+    // a small model otherwise keeps talking.
     let stops: Vec<&str> = if multi_line {
-        vec![FIM_PREFIX, FIM_SUFFIX, "<|fim_pad|>", "<|endoftext|>", "<|file_sep|>"]
+        let mut stops = vec![
+            FIM_PREFIX,
+            FIM_SUFFIX,
+            "<|fim_pad|>",
+            "<|endoftext|>",
+            "<|file_sep|>",
+        ];
+        if precise {
+            stops.insert(0, "\n\n");
+        }
+        stops
     } else {
         vec![
             "\n",
@@ -1141,9 +1370,21 @@ fn completion_request(
     // A very low temperature made the base model copy the closest line in the
     // file. Slightly hotter sampling plus presence/frequency penalties keeps
     // suggestions novel while FIM anchors them to the caret.
-    let temperature = if chat { 0.65 } else { 0.3 };
+    let temperature = if chat {
+        0.65
+    } else if precise {
+        // A review is judged on whether its corrections are right, so it is
+        // sampled almost greedily instead of creatively.
+        0.2
+    } else {
+        0.3
+    };
     let repeat_penalty = if chat { 1.08 } else { 1.12 };
-    let (presence_penalty, frequency_penalty) = if chat { (0.0, 0.0) } else { (0.45, 0.25) };
+    let (presence_penalty, frequency_penalty) = if chat || precise {
+        (0.0, 0.0)
+    } else {
+        (0.45, 0.25)
+    };
     let body = if target.path.contains("api/generate") {
         json!({
             "model": model,
@@ -1191,7 +1432,14 @@ fn completion_request(
         })
     };
     let body = serde_json::to_string(&body).map_err(|e| format!("AI request JSON: {e}"))?;
-    let (status, raw) = http_post(&target, body.as_bytes())?;
+    // A whole-file review prefills the entire document on a modest CPU and
+    // can legitimately take minutes; a ghost hint must fail fast instead.
+    let timeout = if precise {
+        Duration::from_secs(300)
+    } else {
+        Duration::from_secs(90)
+    };
+    let (status, raw) = http_post_timeout(&target, body.as_bytes(), timeout)?;
     if !(200..300).contains(&status) {
         let preview: String = raw.chars().take(240).collect();
         return Err(format!("AI server returned HTTP {status}: {preview}"));
@@ -1221,44 +1469,112 @@ fn completion_text(value: &Value) -> Option<String> {
     None
 }
 
-/// A tiny, language-correct header that anchors Qwen to the file type.
-/// Start the FIM prefix at a line boundary, normally two lines above the
-/// cursor. The anchor stays put while typing on the current line, which makes
-/// llama.cpp's prompt cache effective on slow machines.
-fn prefix_start(chars: &[char], cursor: usize, context_lines: usize, budget: usize) -> usize {
+/// The FIM prefix: the file from its first line up to the caret when it fits
+/// the budget, otherwise its most recent code, always snapped to a line
+/// boundary so half a line is never sent.
+///
+/// Starting at the file top costs nothing after the first request: the text
+/// before the caret is byte-identical between keystrokes, so llama.cpp serves
+/// it from its prompt cache. Once the file outgrows the budget the window
+/// slides by whole lines, which still keeps the cache warm while typing on
+/// the same line.
+fn file_prefix(chars: &[char], cursor: usize, budget: usize) -> String {
     let cursor = cursor.min(chars.len());
-    let mut start = 0;
-    let mut seen = 0;
-    let mut i = cursor;
-    while i > 0 {
-        i -= 1;
-        if chars[i] == '\n' {
-            seen += 1;
-            start = i + 1;
-            if seen > context_lines {
-                break;
-            }
+    if cursor <= budget {
+        return chars[..cursor].iter().collect();
+    }
+    let mut start = cursor.saturating_sub(budget);
+    while start < cursor && chars[start] != '\n' {
+        start += 1;
+    }
+    if start < cursor {
+        start += 1;
+    }
+    chars[start..cursor].iter().collect()
+}
+
+/// Bracket depth at the caret, per `()`, `[]` and `{}`. A suggestion that
+/// closes more blocks than the code ever opened would not compile, so it is
+/// rejected before the editor draws it.
+fn bracket_depth(chars: &[char]) -> [i32; 3] {
+    let mut depth = [0i32; 3];
+    for ch in chars {
+        match ch {
+            '(' => depth[0] += 1,
+            ')' => depth[0] -= 1,
+            '[' => depth[1] += 1,
+            ']' => depth[1] -= 1,
+            '{' => depth[2] += 1,
+            '}' => depth[2] -= 1,
+            _ => {}
         }
     }
-    if cursor.saturating_sub(start) > budget {
-        // A very long line would make the prompt expensive; keep just that
-        // line. Its start remains stable while the cursor moves within it.
-        let mut line_start = 0;
-        let mut i = cursor;
-        while i > 0 {
-            i -= 1;
-            if chars[i] == '\n' {
-                line_start = i + 1;
-                break;
-            }
+    depth
+}
+
+fn closes_too_many(text: &str, open: &[i32; 3]) -> bool {
+    let mut depth = *open;
+    for ch in text.chars() {
+        match ch {
+            '(' => depth[0] += 1,
+            ')' => depth[0] -= 1,
+            '[' => depth[1] += 1,
+            ']' => depth[1] -= 1,
+            '{' => depth[2] += 1,
+            '}' => depth[2] -= 1,
+            _ => continue,
         }
-        start = if line_start > 0 {
-            line_start
-        } else {
-            cursor.saturating_sub(budget)
-        };
+        if depth.iter().any(|value| *value < 0) {
+            return true;
+        }
     }
-    start
+    false
+}
+
+/// Reject an English sentence offered where a line of code belongs. Comments
+/// and doc strings are legitimate suggestions, so they are exempt.
+fn looks_like_prose(text: &str) -> bool {
+    let Some(line) = text.lines().map(str::trim).find(|line| !line.is_empty()) else {
+        return true;
+    };
+    let comment = ["//", "#", "/*", "*", "<!--", "--", "\"\"\"", "'''"]
+        .iter()
+        .any(|prefix| line.starts_with(prefix));
+    if comment {
+        return false;
+    }
+    let code_punctuation = line
+        .chars()
+        .filter(|ch| {
+            matches!(
+                ch,
+                '=' | '(' | ')' | '{' | '}' | '[' | ']' | ';' | ':' | '<' | '>' | '&' | '|'
+                    | '"' | '\'' | '_' | '\\' | '+' | '*' | '/' | '%' | '!'
+            )
+        })
+        .count();
+    let words = line.split_whitespace().count();
+    // "Function to compute the total price." is prose; "let total = a + b;",
+    // "price * quantity" and "return total + tax" are not. A statement that
+    // opens with a code keyword is code even when it is all bare words.
+    words >= 4 && code_punctuation == 0 && !starts_with_code_keyword(line)
+}
+
+fn starts_with_code_keyword(line: &str) -> bool {
+    const KEYWORDS: [&str; 33] = [
+        "return", "let", "const", "var", "if", "else", "elif", "for", "while", "match",
+        "case", "fn", "def", "function", "class", "struct", "impl", "enum", "import", "from",
+        "use", "pub", "async", "await", "yield", "try", "catch", "throw", "raise", "switch",
+        "print", "echo", "new",
+    ];
+    let first = line
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .trim_matches(|ch: char| !ch.is_alphanumeric());
+    KEYWORDS
+        .iter()
+        .any(|keyword| first.eq_ignore_ascii_case(keyword))
 }
 
 fn language_preamble(language: Language) -> Option<String> {
@@ -1299,6 +1615,71 @@ fn echoes_line(text: &str, line: &str) -> bool {
             .lines()
             .map(normalize_line)
             .any(|suggested| suggested == line)
+}
+
+/// Read a whole-file review answer into concrete edits. `lines` is the exact
+/// text the model was shown, so a replacement that matches its own line, or
+/// that names a line the model could not see, is dropped.
+///
+/// Small local models answer loosely, so the parser accepts `12: code`,
+/// `Line 12: code`, `12 - code` and fenced/markdown noise around them, and
+/// treats `DELETE`, `remove` or a lone `-` as a deletion. Invalid line numbers
+/// and no-op replacements are dropped instead of failing the whole review.
+fn parse_file_edits(raw: &str, lines: &[String]) -> Vec<FileEdit> {
+    let line_count = lines.len();
+    let mut edits: Vec<FileEdit> = Vec::new();
+    for raw_line in raw.lines() {
+        let line = raw_line.trim().trim_start_matches(['-', '*', '`']);
+        let line = line.trim();
+        let without_prefix = line
+            .strip_prefix("Line ")
+            .or_else(|| line.strip_prefix("line "))
+            .unwrap_or(line);
+        let Some((number, rest)) = without_prefix.split_once(':') else {
+            continue;
+        };
+        let Ok(number) = number.trim().parse::<usize>() else {
+            continue;
+        };
+        if number == 0 || number > line_count {
+            continue;
+        }
+        let index = number - 1;
+        if edits.iter().any(|edit| edit.line == index) {
+            continue;
+        }
+        let value = rest.trim().trim_start_matches('`').trim();
+        let lowered = value.to_ascii_lowercase();
+        let deletion = matches!(
+            lowered.as_str(),
+            "delete" | "delete this line" | "remove" | "remove this line" | "-" | ""
+        );
+        let text = if deletion {
+            None
+        } else {
+            let value = value.trim_end_matches('`').trim_end();
+            // A placeholder or an explanation is not a corrected line.
+            let placeholder = value.contains("...")
+                || lowered.contains("replacement")
+                || lowered.starts_with("note")
+                || lowered.starts_with("use ")
+                || lowered.starts_with("add ");
+            // Writing back the line the model was shown changes nothing; the
+            // review exists to fix defects, not to reformat working code.
+            let unchanged = lines
+                .get(index)
+                .is_some_and(|original| normalize_line(original) == normalize_line(value));
+            if placeholder || unchanged || value.chars().all(|ch| ch.is_whitespace()) {
+                continue;
+            }
+            Some(value.to_owned())
+        };
+        edits.push(FileEdit { line: index, text });
+        if edits.len() >= 6 {
+            break;
+        }
+    }
+    edits
 }
 
 fn sanitize(raw: &str, max_lines: usize) -> Option<String> {
@@ -1386,7 +1767,11 @@ fn without_existing_lines(
     }
 }
 
-fn http_post(target: &Endpoint, body: &[u8]) -> Result<(u16, String), String> {
+fn http_post_timeout(
+    target: &Endpoint,
+    body: &[u8],
+    timeout: Duration,
+) -> Result<(u16, String), String> {
     let addrs: Vec<_> = (target.host.as_str(), target.port)
         .to_socket_addrs()
         .map_err(|e| format!("Could not resolve {}: {e}", target.host))?
@@ -1398,7 +1783,7 @@ fn http_post(target: &Endpoint, body: &[u8]) -> Result<(u16, String), String> {
     for addr in addrs {
         match TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
             Ok(mut stream) => {
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(90)));
+                let _ = stream.set_read_timeout(Some(timeout));
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
                 let request = format!(
                     "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nAccept: application/json\r\n\r\n",
@@ -1722,14 +2107,46 @@ mod tests {
     }
 
     #[test]
-    fn prefix_starts_at_a_stable_line_boundary() {
-        let chars: Vec<char> = "a\nb\nc\nd".chars().collect();
-        assert_eq!(prefix_start(&chars, 7, 2, 120), 2);
-        // Typing on the same line must not move the anchor.
-        assert_eq!(prefix_start(&chars, 6, 2, 120), 2);
-        // A boosted request has a larger context budget but this short
-        // document has no earlier line to include.
-        assert_eq!(prefix_start(&chars, 7, 4, 120), 2);
+    fn ghost_prefix_reads_the_whole_file_from_the_top() {
+        let chars: Vec<char> = "use a;\n\nfn main() {\n    let x = 1;\n}".chars().collect();
+        // A short file is sent in full, so the prompt cache stays warm while
+        // the user types on the current line.
+        assert_eq!(
+            file_prefix(&chars, 36, 4_000),
+            "use a;\n\nfn main() {\n    let x = 1;\n}"
+        );
+        // Typing inside the line must not change where the prefix starts.
+        assert!(file_prefix(&chars, 33, 4_000).starts_with("use a;\n\nfn main() {"));
+    }
+
+    #[test]
+    fn ghost_prefix_falls_back_to_a_line_aligned_window() {
+        let chars: Vec<char> = "aaaaaaaa\nbbbbbbbb\ncccccccc\ndddddddd".chars().collect();
+        let prefix = file_prefix(&chars, chars.len(), 20);
+        // Never starts in the middle of a line.
+        assert_eq!(prefix, "cccccccc\ndddddddd");
+    }
+
+    #[test]
+    fn suggestions_that_close_more_blocks_than_open_are_dropped() {
+        let text = "fn main() {\n    if ok {\n";
+        let open = bracket_depth(&text[..text.len() - 1].chars().collect::<Vec<_>>().as_slice());
+        assert!(!closes_too_many("        run();", &open));
+        assert!(closes_too_many("        }\n    }\n}", &open));
+    }
+
+    #[test]
+    fn prose_is_not_offered_as_code() {
+        assert!(looks_like_prose("This function should return a number."));
+        assert!(looks_like_prose("Here is the corrected version"));
+        assert!(!looks_like_prose("let total = items.len();"));
+        assert!(!looks_like_prose("// Keep the guard: the list can be empty."));
+        assert!(!looks_like_prose("return result"));
+        // Bare-word expressions are common in Python and must survive.
+        assert!(!looks_like_prose("return total + tax"));
+        assert!(!looks_like_prose("print the result to stdout"));
+        assert!(!looks_like_prose("x * y"));
+        assert!(looks_like_prose("you probably want to handle this case"));
     }
 
     #[test]
@@ -1772,6 +2189,51 @@ mod tests {
         assert!(!echoes_suffix("if count > 0 {", ""));
         // A two-character suffix is too short to judge and is allowed.
         assert!(!echoes_suffix("x", "x;"));
+    }
+
+    #[test]
+    fn file_review_parses_insertions_and_deletions() {
+        let raw = "Here are my suggestions:\n\
+                   12: let total = items.len();\n\
+                   - 40: DELETE\n\
+                   Line 7: `return None;`\n\
+                   99: out of range\n\
+                   12: duplicate line\n\
+                   5: -";
+        let lines: Vec<String> = (1..=60).map(|n| format!("old line {n}")).collect();
+        let edits = parse_file_edits(raw, &lines);
+        assert_eq!(edits.len(), 4);
+        assert_eq!(edits[0].line, 11);
+        assert_eq!(edits[0].text.as_deref(), Some("let total = items.len();"));
+        assert_eq!(edits[1].line, 39);
+        assert_eq!(edits[1].text, None);
+        assert_eq!(edits[2].line, 6);
+        assert_eq!(edits[2].text.as_deref(), Some("return None;"));
+        assert_eq!(edits[3].text, None);
+    }
+
+    #[test]
+    fn file_review_ignores_plain_code() {
+        // A completion that is just code must not be mistaken for line edits,
+        // otherwise accepting the review would rewrite random lines.
+        let lines: Vec<String> = (1..=10).map(|n| format!("old line {n}")).collect();
+        assert!(parse_file_edits("let x = 1;\nif ready {\nrun();\n}", &lines).is_empty());
+    }
+
+    #[test]
+    fn file_review_skips_unchanged_and_placeholder_lines() {
+        let lines: Vec<String> = vec![
+            "let x = 1;".to_owned(),
+            "if let Some(value) = map.get(key) {".to_owned(),
+            "    println!(\"done\");".to_owned(),
+        ];
+        let raw = "1: let x = 1;\n\
+                   2: if let Some(value) = map.get(key) {\n\
+                   3: replacement for line 3\n\
+                   3: ...";
+        // Restating a correct line, a placeholder and an ellipsis are all
+        // rejected; the two identical suggestions for line 3 collapse.
+        assert!(parse_file_edits(raw, &lines).is_empty());
     }
 
     #[test]
