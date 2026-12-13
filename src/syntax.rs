@@ -325,14 +325,22 @@ pub fn highlight(
 ) -> LayoutJob {
     let mut b = Builder::new(palette, font, wrap_width);
     let mut state = State::None;
-    for line in text.split('\n') {
-        if !b.job.text.is_empty() {
+    for (index, line) in text.split('\n').enumerate() {
+        if index > 0 {
             b.newline();
         }
         highlight_line(line, language, &mut state, &mut b);
     }
     if b.job.sections.is_empty() {
-        b.push(" ", Token::Plain);
+        b.job.append(
+            "",
+            0.0,
+            TextFormat {
+                font_id: b.font.clone(),
+                color: b.p.fg,
+                ..Default::default()
+            },
+        );
     }
     b.job
 }
@@ -403,6 +411,7 @@ fn highlight_c_like(line: &str, language: Language, state: &mut State, b: &mut B
         if let Some(end) = line.find("*/") {
             b.push(&line[..end + 2], Token::Comment);
             i = end + 2;
+            plain_start = i;
             *state = State::None;
         } else {
             b.push(line, Token::Comment);
@@ -1403,17 +1412,18 @@ fn highlight_key_value(line: &str, language: Language, state: &mut State, b: &mu
 }
 
 fn highlight_sql(line: &str, state: &mut State, b: &mut Builder<'_>) {
+    let mut i = 0;
     if let State::CComment = *state {
         if let Some(end) = line.find("*/") {
             b.push(&line[..end + 2], Token::Comment);
+            i = end + 2;
             *state = State::None;
         } else {
             b.push(line, Token::Comment);
             return;
         }
     }
-    let mut i = 0;
-    let mut plain_start = 0;
+    let mut plain_start = i;
     while i < line.len() {
         let ch = line[i..].chars().next().unwrap_or('\0');
         if line[i..].starts_with("--") {
@@ -1625,6 +1635,47 @@ mod tests {
         for lang in [Language::Rust, Language::Python, Language::Html] {
             let job = highlight(text, lang, FontId::monospace(14.0), f32::INFINITY, &builtin("Kodemo Dark").unwrap());
             assert_eq!(job.text, text);
+        }
+    }
+
+    #[test]
+    fn multiline_comment_endings_do_not_duplicate_text() {
+        let palette = builtin("Kodemo Dark").unwrap();
+        for language in [Language::Rust, Language::C, Language::Php, Language::Sql] {
+            for text in [
+                "/*\nBy: name\n*/\n\nmod ui;\n",
+                "/*\ncomment ends */ let value = 2;",
+                "/*\ncomment ends */",
+            ] {
+                let job = highlight(text, language, FontId::monospace(14.0), f32::INFINITY, &palette);
+                assert_eq!(job.text, text, "{language:?}");
+                let end = text.find("*/").unwrap();
+                let section = job.sections.iter()
+                    .find(|section| section.byte_range.contains(&end))
+                    .unwrap();
+                assert_eq!(section.format.color, palette.syntax_comment, "{language:?}");
+            }
+            let rust_source = include_str!("main.rs");
+            let job = highlight(rust_source, Language::Rust, FontId::monospace(14.0), f32::INFINITY, &palette);
+            assert_eq!(job.text, rust_source);
+        }
+    }
+
+    #[test]
+    fn empty_and_leading_blank_lines_are_preserved() {
+        let palette = builtin("Kodemo Dark").unwrap();
+        for text in ["", "\n", "\n\nfn main() {}\n"] {
+            let job = highlight(text, Language::Rust, FontId::monospace(14.0), f32::INFINITY, &palette);
+            assert_eq!(job.text, text);
+            if text.is_empty() {
+                let ctx = eframe::egui::Context::default();
+                let _ = ctx.run(Default::default(), |ctx| {
+                    eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                        let galley = ui.fonts(|fonts| fonts.layout_job(job.clone()));
+                        assert!(galley.size().y > 0.0);
+                    });
+                });
+            }
         }
     }
 }

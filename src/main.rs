@@ -19,6 +19,7 @@ mod native_picker;
 mod php_server;
 mod preview;
 mod preview_server;
+mod plugins;
 mod run;
 mod settings;
 mod setup_gui;
