@@ -312,14 +312,14 @@ impl HoverPreview {
             .fixed_pos(pos)
             .constrain(true)
             .show(ctx, |ui| {
-                popup_frame(palette).show(ui, |ui| {
+                popup_frame(palette).corner_radius(ui.style().visuals.window_corner_radius).show(ui, |ui| {
                     ui.set_width(width - 18.0);
                     let name = file_name(path);
                     if let Some((texture, size, original, cached_kind)) = cached {
                         let scale = (size.x / IMAGE_BOX.x).max(size.y / IMAGE_BOX.y).max(1.0);
                         let fitted = size / scale;
                         let image = egui::Image::new((texture, fitted))
-                            .corner_radius(5)
+                            .corner_radius(ui.style().visuals.widgets.inactive.corner_radius)
                             .max_size(fitted);
                         if cached_kind == Kind::Video && !self.video_active(path) {
                             ui.add(image);
@@ -666,7 +666,7 @@ impl HoverPreview {
             .fixed_pos(pos)
             .constrain(true)
             .show(ctx, |ui| {
-                popup_frame(palette).show(ui, |ui| {
+                popup_frame(palette).corner_radius(ui.style().visuals.window_corner_radius).show(ui, |ui| {
                     ui.set_width(width - 18.0);
                     ui.horizontal(|ui| {
                         let (rect, _) =
@@ -731,14 +731,36 @@ impl HoverPreview {
 }
 
 /// Decode a still frame for the in-editor media viewer. Audio has no frame.
+///
+/// Unlike the hover thumbnail this keeps the asset at its original size (up
+/// to a GPU-safe 4096 px), so zooming the editor viewer does not reveal a
+/// 320 px thumbnail stretched into a blurry, over-compressed image.
 pub fn load_still(path: &Path, kind: Kind) -> Option<(Vec<u8>, usize, usize, usize, usize)> {
-    let decoded = decode_preview(path, kind).ok()?;
+    const MAX_SIDE: u32 = 4096;
+    let bytes = match kind {
+        Kind::Image => fs::read(path).ok()?,
+        Kind::Svg => ffmpeg_svg_sized(path, 1600).ok()?,
+        Kind::Video => ffmpeg_video_frame(path).ok()?,
+        Kind::Audio => return None,
+    };
+    let mut image = image::load_from_memory(&bytes).ok()?;
+    let (original_width, original_height) = (image.width() as usize, image.height() as usize);
+    if image.width().max(image.height()) > MAX_SIDE {
+        let scale = MAX_SIDE as f32 / image.width().max(image.height()) as f32;
+        image = image.resize(
+            ((image.width() as f32 * scale) as u32).max(1),
+            ((image.height() as f32 * scale) as u32).max(1),
+            image::imageops::FilterType::Lanczos3,
+        );
+    }
+    let rgba = image.to_rgba8();
+    let (width, height) = rgba.dimensions();
     Some((
-        decoded.pixels,
-        decoded.width,
-        decoded.height,
-        decoded.original_width,
-        decoded.original_height,
+        rgba.into_raw(),
+        width as usize,
+        height as usize,
+        original_width,
+        original_height,
     ))
 }
 
@@ -764,7 +786,7 @@ fn decode_preview(path: &Path, kind: Kind) -> Result<DecodedImage, String> {
         Kind::Svg | Kind::Video => {
             let (w, h) = probe_dimensions(path, kind);
             let bytes = match kind {
-                Kind::Svg => ffmpeg_svg(path)?,
+                Kind::Svg => ffmpeg_svg_sized(path, 640)?,
                 _ => ffmpeg_video_frame(path)?,
             };
             (bytes, w, h)
@@ -785,7 +807,7 @@ fn decode_preview(path: &Path, kind: Kind) -> Result<DecodedImage, String> {
     })
 }
 
-fn ffmpeg_svg(path: &Path) -> Result<Vec<u8>, String> {
+fn ffmpeg_svg_sized(path: &Path, max: u32) -> Result<Vec<u8>, String> {
     let output = Command::new("ffmpeg")
         .args(["-v", "error", "-i"])
         .arg(path)
@@ -793,7 +815,7 @@ fn ffmpeg_svg(path: &Path) -> Result<Vec<u8>, String> {
             "-frames:v",
             "1",
             "-vf",
-            "scale=640:640:force_original_aspect_ratio=decrease",
+            &format!("scale={max}:{max}:force_original_aspect_ratio=decrease"),
             "-f",
             "image2pipe",
             "-vcodec",

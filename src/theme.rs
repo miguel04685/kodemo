@@ -1489,19 +1489,25 @@ pub fn apply_style(ctx: &egui::Context, settings: &Settings, p: &ThemePalette) {
     v.faint_bg_color = p.panel_alt;
     v.code_bg_color = p.panel_alt;
     v.window_stroke = Stroke::new(1.0_f32, p.border_strong);
-    v.window_corner_radius = CornerRadius::same(10);
-    v.menu_corner_radius = CornerRadius::same(8);
+    // Roundness and shadow strength are user settings; every panel, popup and
+    // widget below inherits these two numbers instead of hard-coding them.
+    let radius = settings.ui_roundness as f32;
+    let widget_radius = (radius * 0.75).round() as u8;
+    let shadow = settings.ui_shadow as f32 / 100.0;
+    let shadow_alpha = |base: u8| ((base as f32 * shadow) as u8).min(220);
+    v.window_corner_radius = CornerRadius::same((radius + 2.0) as u8);
+    v.menu_corner_radius = CornerRadius::same(radius as u8);
     v.window_shadow = egui::epaint::Shadow {
-        offset: [0, 10],
-        blur: 28,
+        offset: [0, (10.0 * shadow) as i8],
+        blur: (28.0 * shadow) as u8,
         spread: 0,
-        color: Color32::from_black_alpha(96),
+        color: Color32::from_black_alpha(shadow_alpha(96)),
     };
     v.popup_shadow = egui::epaint::Shadow {
-        offset: [0, 6],
-        blur: 18,
+        offset: [0, (6.0 * shadow) as i8],
+        blur: (18.0 * shadow) as u8,
         spread: 0,
-        color: Color32::from_black_alpha(72),
+        color: Color32::from_black_alpha(shadow_alpha(72)),
     };
     v.window_highlight_topmost = true;
     v.hyperlink_color = p.accent;
@@ -1519,7 +1525,7 @@ pub fn apply_style(ctx: &egui::Context, settings: &Settings, p: &ThemePalette) {
     v.widgets.noninteractive.weak_bg_fill = p.panel_alt;
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border);
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.fg);
-    v.widgets.noninteractive.corner_radius = CornerRadius::same(6);
+    v.widgets.noninteractive.corner_radius = CornerRadius::same(widget_radius);
 
     // Scroll bars paint their handle from `bg_fill` (egui's scroll_area), so
     // these also give the tab strip and every scrollable panel a handle that
@@ -1528,27 +1534,33 @@ pub fn apply_style(ctx: &egui::Context, settings: &Settings, p: &ThemePalette) {
     v.widgets.inactive.weak_bg_fill = p.panel_alt;
     v.widgets.inactive.bg_stroke = Stroke::new(0.0_f32, Color32::TRANSPARENT);
     v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.fg);
-    v.widgets.inactive.corner_radius = CornerRadius::same(6);
+    v.widgets.inactive.corner_radius = CornerRadius::same(widget_radius);
 
     v.widgets.hovered.bg_fill = p.scrollbar_hover;
     v.widgets.hovered.weak_bg_fill = p.hover;
     v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.border_strong);
     v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.fg);
-    v.widgets.hovered.corner_radius = CornerRadius::same(6);
+    v.widgets.hovered.corner_radius = CornerRadius::same(widget_radius);
 
     v.widgets.active.bg_fill = p.scrollbar_hover;
     v.widgets.active.weak_bg_fill = p.panel_alt;
     v.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.accent);
     v.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.fg);
-    v.widgets.active.corner_radius = CornerRadius::same(6);
+    v.widgets.active.corner_radius = CornerRadius::same(widget_radius);
 
     v.widgets.open = v.widgets.hovered.clone();
-    style.spacing.item_spacing = Vec2::new(7.0, 5.0);
-    style.spacing.button_padding = Vec2::new(10.0, 5.0);
-    style.spacing.window_margin = Margin::same(10);
+    // A soft accent halo on hover instead of a hard gray outline is what makes
+    // the chrome read as a modern desktop toolkit (Bootstrap 5 / Deepin).
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, alpha(p.accent, 90));
+    v.widgets.active.bg_stroke = Stroke::new(1.2_f32, p.accent);
+    v.widgets.active.expansion = 1.0;
+    v.widgets.hovered.expansion = 0.5;
+    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+    style.spacing.button_padding = Vec2::new(11.0, 5.0);
+    style.spacing.window_margin = Margin::same(12);
     style.spacing.menu_margin = Margin::symmetric(8, 6);
     style.spacing.indent = 14.0;
-    style.spacing.interact_size.y = 24.0;
+    style.spacing.interact_size.y = 25.0;
     style.spacing.scroll.bar_width = 10.0;
     // egui defaults to the text color for scroll handles, which ignored the
     // palette and made tab indicators look detached from the theme.

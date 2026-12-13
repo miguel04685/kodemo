@@ -1,4 +1,4 @@
-use crate::ai::{AiEngine, AiStatus};
+use crate::ai::{AiEngine, AiStatus, FileEdit};
 use crate::ai_plan::{self, AiPlan};
 use crate::installer::{self, InstallJob};
 use crate::assist;
@@ -100,6 +100,14 @@ impl Activity {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AboutTab {
+    Overview,
+    Story,
+    Qa,
+    License,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PanelTab {
     Problems,
     Output,
@@ -139,6 +147,7 @@ enum Command {
     ToggleComment,
     ToggleMinimap,
     ToggleGhost,
+    FileGhost,
     ToggleAi,
     ToggleEnergySaver,
     StartPreview,
@@ -434,6 +443,7 @@ enum PromptKind {
     GoToLine,
 }
 
+#[derive(Clone)]
 struct PromptDialog {
     kind: PromptKind,
     title: String,
@@ -522,6 +532,7 @@ pub struct KodemoApp {
     settings_open: bool,
     settings_snapshot: Option<Settings>,
     about_open: bool,
+    about_tab: AboutTab,
     help_open: bool,
     quick: QuickOpen,
     picker: FilePicker,
@@ -559,6 +570,10 @@ pub struct KodemoApp {
     media_error: Option<PathBuf>,
     media_audio: Option<(PathBuf, std::process::Child)>,
     editor_hover: Option<(PathBuf, egui::Rect)>,
+    /// True while a mouse selection started in the code editor is still being
+    /// dragged, even after the pointer leaves the text and selection follows
+    /// it by scrolling.
+    editor_selecting: bool,
     ai: AiEngine,
     ai_due: Option<Instant>,
     chat_messages: Vec<(bool, String)>,
@@ -570,10 +585,18 @@ pub struct KodemoApp {
     plan_generate_project: bool,
     install_job: Option<(InstallTarget, InstallJob)>,
     missing_tool: Option<MissingTool>,
+    /// True while a dismissed dialog is fading out. The data stays around for
+    /// the 130 ms animation and is dropped once the opacity reaches zero.
+    prompt_fading: bool,
+    confirm_fading: bool,
+    missing_tool_fading: bool,
+    color_pick_fading: bool,
     ai_review: Vec<String>,
     ai_underlines: Vec<DiagnosticSpan>,
     ghost_shown_at: Option<Instant>,
     ghost_attempts: u8,
+    /// Whether the current whole-file review already painted its red lines.
+    review_marked: bool,
     ghost_controls_rect: Option<egui::Rect>,
     hardware: HardwareInfo,
     proc_stats: ProcSampler,
@@ -623,6 +646,11 @@ pub struct KodemoApp {
     close_requested_handled: bool,
     view_initialized: bool,
     started: Instant,
+    /// When the first frame was actually painted. `started` is set while the
+    /// app is still loading fonts and the model, so measuring the opening fade
+    /// from it made the window snap in: the 180 ms were already gone before
+    /// anything was drawn.
+    first_frame_at: Option<Instant>,
     last_trim: Instant,
 }
 
@@ -697,6 +725,7 @@ impl KodemoApp {
             settings_open: false,
             settings_snapshot: None,
             about_open: false,
+            about_tab: AboutTab::Overview,
             help_open: false,
             quick: QuickOpen::default(),
             picker: FilePicker::default(),
@@ -734,6 +763,7 @@ impl KodemoApp {
             media_error: None,
             media_audio: None,
             editor_hover: None,
+            editor_selecting: false,
             ai,
             ai_due: None,
             chat_messages: vec![(
@@ -749,10 +779,15 @@ impl KodemoApp {
             plan_generate_project: false,
             install_job: None,
             missing_tool: None,
+            prompt_fading: false,
+            confirm_fading: false,
+            missing_tool_fading: false,
+            color_pick_fading: false,
             ai_review: Vec::new(),
             ai_underlines: Vec::new(),
             ghost_shown_at: None,
             ghost_attempts: 0,
+            review_marked: false,
             ghost_controls_rect: None,
             hardware: HardwareInfo::detect(),
             proc_stats: ProcSampler::default(),
@@ -803,6 +838,7 @@ impl KodemoApp {
             close_requested_handled: false,
             view_initialized: false,
             started: Instant::now(),
+            first_frame_at: None,
             last_trim: Instant::now(),
             settings,
         };
@@ -816,7 +852,7 @@ impl KodemoApp {
         app.log(format!(
             "Kodemo {} · {} · {} rendering",
             env!("CARGO_PKG_VERSION"),
-            if app.settings.lang.is_pt() { "Português" } else { "English" },
+            app.settings.lang.label(),
             if software { "software" } else { "hardware" }
         ));
         if first_run {
@@ -941,6 +977,75 @@ impl KodemoApp {
             || self.prompt.is_some()
             || self.confirm.is_some()
             || ctx.memory(|m| m.any_popup_open())
+    }
+
+    /// Popup opacity, eased in both directions. Popups used to vanish on the
+    /// frame they were dismissed; keeping the modal alive while the value
+    /// falls to zero gives them the same fade-out the side panels have.
+    fn popup_alpha(&self, ctx: &egui::Context, id: Id, open: bool) -> f32 {
+        let time = if self.settings.animations {
+            0.13
+        } else {
+            0.0
+        };
+        let alpha = ctx.animate_bool_with_time_and_easing(id.with("popup-fade"), open, time, |t| {
+            t * t * (3.0 - 2.0 * t)
+        });
+        if alpha > 0.001 && !open {
+            ctx.request_repaint();
+        }
+        alpha
+    }
+
+    /// Frameless windows lose the window manager's resize grips, which is why
+    /// the built-in title bar used to make Kodemo impossible to resize. This
+    /// paints an invisible 6 px band around the viewport and starts a native
+    /// resize drag when one of its edges or corners is pressed.
+    fn window_resize_band(&mut self, ctx: &egui::Context) {
+        if !self.settings.custom_titlebar || self.settings.fullscreen {
+            return;
+        }
+        if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+            return;
+        }
+        let Some(pointer) = ctx.pointer_latest_pos() else {
+            return;
+        };
+        let rect = ctx.screen_rect();
+        let band = 6.0;
+        let west = pointer.x <= rect.left() + band;
+        let east = pointer.x >= rect.right() - band;
+        let north = pointer.y <= rect.top() + band;
+        let south = pointer.y >= rect.bottom() - band;
+        let direction = match (west, east, north, south) {
+            (true, _, true, _) => Some(egui::viewport::ResizeDirection::NorthWest),
+            (_, true, true, _) => Some(egui::viewport::ResizeDirection::NorthEast),
+            (true, _, _, true) => Some(egui::viewport::ResizeDirection::SouthWest),
+            (_, true, _, true) => Some(egui::viewport::ResizeDirection::SouthEast),
+            (true, _, _, _) => Some(egui::viewport::ResizeDirection::West),
+            (_, true, _, _) => Some(egui::viewport::ResizeDirection::East),
+            (_, _, true, _) => Some(egui::viewport::ResizeDirection::North),
+            (_, _, _, true) => Some(egui::viewport::ResizeDirection::South),
+            _ => None,
+        };
+        let Some(direction) = direction else {
+            return;
+        };
+        ctx.set_cursor_icon(match direction {
+            egui::viewport::ResizeDirection::North | egui::viewport::ResizeDirection::South => {
+                egui::CursorIcon::ResizeVertical
+            }
+            egui::viewport::ResizeDirection::East | egui::viewport::ResizeDirection::West => {
+                egui::CursorIcon::ResizeHorizontal
+            }
+            egui::viewport::ResizeDirection::NorthWest
+            | egui::viewport::ResizeDirection::SouthEast => egui::CursorIcon::ResizeNwSe,
+            egui::viewport::ResizeDirection::NorthEast
+            | egui::viewport::ResizeDirection::SouthWest => egui::CursorIcon::ResizeNeSw,
+        });
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
+        }
     }
 
     fn apply_theme(&mut self, ctx: &egui::Context) {
@@ -1266,7 +1371,7 @@ impl KodemoApp {
             return;
         }
         if self.docs.iter().any(Document::modified) {
-            self.confirm = Some(ConfirmDialog {
+            self.set_confirm(ConfirmDialog {
                 kind: ConfirmKind::CloseProject,
                 message: t(
                     self.lang(),
@@ -1331,7 +1436,7 @@ impl KodemoApp {
         };
         if doc.modified() {
             let name = doc.title.clone();
-            self.confirm = Some(ConfirmDialog {
+            self.set_confirm(ConfirmDialog {
                 kind: ConfirmKind::CloseTab(index),
                 message: if self.lang().is_pt() {
                     format!("Deseja salvar as alterações em “{name}”?")
@@ -1551,6 +1656,9 @@ impl KodemoApp {
 
     fn invalidate_ai(&mut self) {
         self.ai.invalidate();
+        // Text changed under the caret, so a whole-file review is out of date.
+        self.ai.cancel_review();
+        self.review_marked = false;
         self.ai_due = None;
         self.ghost_shown_at = None;
         self.ghost_controls_rect = None;
@@ -1579,6 +1687,25 @@ impl KodemoApp {
         // transparently, so this only costs a short load on the next edit.
         if self.ai.release_if_idle(Duration::from_secs(240)) {
             self.log("AI model released after an idle period.".to_owned());
+        }
+        // A whole-file review paints the lines it wants to change in red, so
+        // the wrong line and the green correction can be compared at a glance.
+        let review_edits = self
+            .ai
+            .file_review
+            .as_ref()
+            .map(|review| review.edits.clone());
+        if let Some(edits) = review_edits {
+            if !self.review_marked {
+                self.review_marked = true;
+                self.ai_underlines = self
+                    .active_doc()
+                    .map(|doc| review_underlines(&doc.text, &edits))
+                    .unwrap_or_default();
+            }
+        } else if self.review_marked {
+            self.review_marked = false;
+            self.ai_underlines.clear();
         }
         if !had_suggestion && self.ai.suggestion.is_some() {
             self.ghost_shown_at = Some(Instant::now());
@@ -1679,7 +1806,12 @@ impl KodemoApp {
         }
         if self.pending_chat_prompt.is_some() && !self.chat_busy && self.ai.chat_ready() {
             if let Some(prompt) = self.pending_chat_prompt.take() {
-                self.chat_busy = self.ai.request_chat(prompt, 384, &self.settings);
+                self.chat_busy = self.ai.request_chat(prompt.clone(), 384, &self.settings);
+                if !self.chat_busy {
+                    // A review owns the server right now; keep the question
+                    // and send it as soon as the review is done.
+                    self.pending_chat_prompt = Some(prompt);
+                }
             }
         }
         if self.pending_chat_prompt.is_some()
@@ -2125,7 +2257,7 @@ impl KodemoApp {
         match action {
             ExplorerAction::OpenFile(path) => self.open_path(path, None, true),
             ExplorerAction::NewFile(parent) => {
-                self.prompt = Some(PromptDialog {
+                self.set_prompt(PromptDialog {
                     kind: PromptKind::NewFile(parent),
                     title: t(self.lang(), "New File", "Novo arquivo").to_owned(),
                     value: String::new(),
@@ -2137,7 +2269,7 @@ impl KodemoApp {
                 // Folder creation stays inside egui: a two-field native chooser
                 // is slower than the compact inline prompt and looks foreign in
                 // the editor. Files still use the platform save dialog.
-                self.prompt = Some(PromptDialog {
+                self.set_prompt(PromptDialog {
                     kind: PromptKind::NewFolder(parent),
                     title: t(self.lang(), "New Folder", "Nova pasta").to_owned(),
                     value: String::new(),
@@ -2151,7 +2283,7 @@ impl KodemoApp {
                     .and_then(|n| n.to_str())
                     .unwrap_or_default()
                     .to_owned();
-                self.prompt = Some(PromptDialog {
+                self.set_prompt(PromptDialog {
                     kind: PromptKind::Rename(path),
                     title: t(self.lang(), "Rename", "Renomear").to_owned(),
                     value,
@@ -2184,6 +2316,14 @@ impl KodemoApp {
                             "Estes itens e todo o conteúdo das pastas selecionadas serão excluídos permanentemente:"),
                         warning,
                         paths.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join("\n")),
+            ExplorerAction::Delete(path) => {
+                self.set_confirm(ConfirmDialog {
+                    kind: ConfirmKind::Delete(path.clone()),
+                    message: format!(
+                        "{} “{}”?",
+                        t(self.lang(), "Delete", "Excluir"),
+                        path.file_name().and_then(|n| n.to_str()).unwrap_or("")
+                    ),
                 });
                 self.show_panel = true;
             }
@@ -2436,7 +2576,7 @@ impl KodemoApp {
         match command {
             Command::NewFile => {
                 let parent = self.root_for_new_file();
-                self.prompt = Some(PromptDialog {
+                self.set_prompt(PromptDialog {
                     kind: PromptKind::NewFile(parent),
                     title: t(self.lang(), "New File", "Novo arquivo").to_owned(),
                     value: String::new(),
@@ -2446,7 +2586,7 @@ impl KodemoApp {
             }
             Command::NewFolder => {
                 let parent = self.root_for_new_file();
-                self.prompt = Some(PromptDialog {
+                self.set_prompt(PromptDialog {
                     kind: PromptKind::NewFolder(parent),
                     title: t(self.lang(), "New Folder", "Nova pasta").to_owned(),
                     value: String::new(),
@@ -2513,7 +2653,7 @@ impl KodemoApp {
             }
             Command::RenameWorkspace => {
                 if let Some(root) = self.workspace() {
-                    self.prompt = Some(PromptDialog {
+                    self.set_prompt(PromptDialog {
                         kind: PromptKind::Rename(root.clone()),
                         title: t(self.lang(), "Rename Workspace", "Renomear pasta de trabalho").to_owned(),
                         value: root
@@ -2543,7 +2683,7 @@ impl KodemoApp {
                 self.search.focus = true;
             }
             Command::GoToLine => {
-                self.prompt = Some(PromptDialog {
+                self.set_prompt(PromptDialog {
                     kind: PromptKind::GoToLine,
                     title: t(self.lang(), "Go to Line", "Ir para a linha").to_owned(),
                     value: String::new(),
@@ -2586,6 +2726,7 @@ impl KodemoApp {
                 self.invalidate_ai();
                 self.settings_dirty = true;
             }
+            Command::FileGhost => self.request_file_review(),
             Command::ToggleAi => {
                 self.settings.ai_enabled = !self.settings.ai_enabled;
                 self.ai.configure(&self.settings);
@@ -2786,7 +2927,7 @@ impl KodemoApp {
 
     fn request_exit(&mut self, ctx: &egui::Context) {
         if self.docs.iter().any(Document::modified) {
-            self.confirm = Some(ConfirmDialog {
+            self.set_confirm(ConfirmDialog {
                 kind: ConfirmKind::CloseApp,
                 message: t(
                     self.lang(),
@@ -3041,7 +3182,7 @@ impl KodemoApp {
         match prompt.kind.clone() {
             PromptKind::NewFile(parent) => {
                 let Some(name) = util::sanitize_file_name(&prompt.value) else {
-                    self.prompt = Some(PromptDialog {
+                    self.set_prompt(PromptDialog {
                         error: Some(
                             t(self.lang(), "Type a valid file name.", "Digite um nome de arquivo válido.")
                                 .to_owned(),
@@ -3052,7 +3193,7 @@ impl KodemoApp {
                 };
                 let path = parent.join(&name);
                 if path.exists() {
-                    self.prompt = Some(PromptDialog {
+                    self.set_prompt(PromptDialog {
                         error: Some(t(self.lang(), "That file already exists.", "Esse arquivo já existe.").to_owned()),
                         ..prompt
                     });
@@ -3093,7 +3234,7 @@ impl KodemoApp {
             }
             PromptKind::NewFolder(parent) => {
                 let Some(name) = util::sanitize_file_name(&prompt.value) else {
-                    self.prompt = Some(PromptDialog {
+                    self.set_prompt(PromptDialog {
                         error: Some(t(self.lang(), "Type a valid folder name.", "Digite um nome de pasta válido.").to_owned()),
                         ..prompt
                     });
@@ -3114,7 +3255,7 @@ impl KodemoApp {
                         );
                     }
                     Err(err) => {
-                        self.prompt = Some(PromptDialog {
+                        self.set_prompt(PromptDialog {
                             error: Some(err),
                             ..prompt
                         });
@@ -3123,7 +3264,7 @@ impl KodemoApp {
             }
             PromptKind::Rename(old) => {
                 let Some(name) = util::sanitize_file_name(&prompt.value) else {
-                    self.prompt = Some(PromptDialog {
+                    self.set_prompt(PromptDialog {
                         error: Some(t(self.lang(), "Type a valid name.", "Digite um nome válido.").to_owned()),
                         ..prompt
                     });
@@ -3134,7 +3275,7 @@ impl KodemoApp {
                 };
                 let new = parent.join(&name);
                 if new.exists() && new != old {
-                    self.prompt = Some(PromptDialog {
+                    self.set_prompt(PromptDialog {
                         error: Some(t(self.lang(), "That name is already in use.", "Esse nome já está em uso.").to_owned()),
                         ..prompt
                     });
@@ -3168,7 +3309,7 @@ impl KodemoApp {
                         );
                     }
                     Err(err) => {
-                        self.prompt = Some(PromptDialog {
+                        self.set_prompt(PromptDialog {
                             error: Some(format!("{err}")),
                             ..prompt
                         });
@@ -3179,7 +3320,7 @@ impl KodemoApp {
                 if let Ok(line) = prompt.value.trim().parse::<usize>() {
                     self.set_pending_line(self.active, line);
                 } else {
-                    self.prompt = Some(PromptDialog {
+                    self.set_prompt(PromptDialog {
                         error: Some(t(self.lang(), "Type a line number.", "Digite um número de linha.").to_owned()),
                         ..prompt
                     });
@@ -3244,6 +3385,7 @@ impl eframe::App for KodemoApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let first_frame_at = *self.first_frame_at.get_or_insert_with(Instant::now);
         if let Some(start) = self.closing_since {
             if start.elapsed() >= Duration::from_millis(180) {
                 self.allow_close = true;
@@ -3258,7 +3400,7 @@ impl eframe::App for KodemoApp {
                 self.close_requested_handled = true;
                 if self.docs.iter().any(Document::modified) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                    self.confirm = Some(ConfirmDialog {
+                    self.set_confirm(ConfirmDialog {
                         kind: ConfirmKind::CloseApp,
                         message: t(
                             self.lang(),
@@ -3303,6 +3445,7 @@ impl eframe::App for KodemoApp {
             }
         }
         self.handle_shortcuts(ctx);
+        self.window_resize_band(ctx);
 
         self.show_menubar(ctx);
         self.show_statusbar(ctx);
@@ -3347,7 +3490,6 @@ impl eframe::App for KodemoApp {
         self.show_settings(ctx);
         self.show_color_picker(ctx);
         self.show_design_tools(ctx);
-        self.show_about(ctx);
         self.show_help(ctx);
         self.show_update_popup(ctx);
         self.show_completion(ctx);
@@ -3365,6 +3507,10 @@ impl eframe::App for KodemoApp {
             self.lang(),
             &self.palette,
         );
+        self.show_file_review(ctx);
+        // About is a full-screen modal and must paint after every other
+        // floating surface (palette, popups, ghost controls).
+        self.show_about(ctx);
         self.maybe_request_ai();
         self.process_pending(ctx);
 
@@ -3481,20 +3627,23 @@ impl eframe::App for KodemoApp {
                 Color32::from_black_alpha((t * 255.0) as u8),
             );
             ctx.request_repaint_after(Duration::from_millis(16));
-        } else if self.started.elapsed() < Duration::from_millis(180) {
-            // Symmetric opening fade, so the window appears instead of
-            // snapping into place.
-            let t = (self.started.elapsed().as_secs_f32() / 0.18).clamp(0.0, 1.0);
-            let painter = ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Foreground,
-                Id::new("kodemo-open-fade"),
-            ));
-            painter.rect_filled(
-                ctx.screen_rect(),
-                0.0,
-                Color32::from_black_alpha(((1.0 - t) * 255.0) as u8),
-            );
-            ctx.request_repaint_after(Duration::from_millis(16));
+        } else {
+            // Symmetric opening fade, measured from the first painted frame so
+            // the window actually appears instead of snapping into place after
+            // startup work ate the animation.
+            let t = (first_frame_at.elapsed().as_secs_f32() / 0.22).clamp(0.0, 1.0);
+            if t < 1.0 {
+                let painter = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    Id::new("kodemo-open-fade"),
+                ));
+                painter.rect_filled(
+                    ctx.screen_rect(),
+                    0.0,
+                    Color32::from_black_alpha(((1.0 - t) * 255.0) as u8),
+                );
+                ctx.request_repaint_after(Duration::from_millis(16));
+            }
         }
     }
 }
@@ -3573,6 +3722,8 @@ impl KodemoApp {
             command = Some(Command::CompileProject);
         } else if ctx.input_mut(|i| i.consume_shortcut(&shortcut(Modifiers::CTRL | Modifiers::SHIFT, Key::F))) {
             command = Some(Command::FindInFiles);
+        } else if ctx.input_mut(|i| i.consume_shortcut(&shortcut(Modifiers::CTRL | Modifiers::SHIFT, Key::G))) {
+            command = Some(Command::FileGhost);
         } else if ctx.input_mut(|i| i.consume_shortcut(&shortcut(Modifiers::CTRL, Key::G))) {
             command = Some(Command::GoToLine);
         } else if ctx.input_mut(|i| i.consume_shortcut(&shortcut(Modifiers::CTRL, Key::Slash))) {
@@ -3658,8 +3809,9 @@ impl KodemoApp {
                             }
                             for file in recent_files.iter().take(10) {
                                 ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
                                     let label = util::trimmed_center(&format_relative(Path::new(file)), 58);
-                                    if ui.add(egui::Button::new(label).frame(false).min_size(Vec2::new(240.0, 0.0))).clicked() {
+                                    if ui.add(egui::Button::new(label).frame(false).min_size(Vec2::new(232.0, 0.0))).clicked() {
                                         *command = Some(Command::OpenRecentFile(file.clone()));
                                         ui.close_menu();
                                     }
@@ -3673,8 +3825,9 @@ impl KodemoApp {
                                 ui.separator();
                                 for folder in recent_folders.iter().take(6) {
                                     ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
                                         let label = util::trimmed_center(&format_relative(Path::new(folder)), 58);
-                                        if ui.add(egui::Button::new(label).frame(false).min_size(Vec2::new(240.0, 0.0))).clicked() {
+                                        if ui.add(egui::Button::new(label).frame(false).min_size(Vec2::new(232.0, 0.0))).clicked() {
                                             *command = Some(Command::OpenRecentFolder(folder.clone()));
                                             ui.close_menu();
                                         }
@@ -3725,6 +3878,7 @@ impl KodemoApp {
                         ui.separator();
                         menu_item(ui, t(lang, "Word Wrap", "Quebra de linha"), "", Command::ToggleWordWrap, command);
                         menu_item(ui, t(lang, "Ghost Suggestions", "Sugestões fantasma"), "", Command::ToggleGhost, command);
+                        menu_item(ui, t(lang, "Review the whole file", "Revisar o arquivo inteiro"), "Ctrl+Shift+G", Command::FileGhost, command);
                         ui.separator();
                         ui.menu_button(t(lang, "Theme", "Tema"), |ui| {
                             for name in theme::theme_names() {
@@ -3834,8 +3988,34 @@ impl KodemoApp {
                 ui.visuals_mut().widgets.active.weak_bg_fill = palette.panel_alt;
                 ui.visuals_mut().widgets.active.bg_fill = palette.panel_alt;
                 ui.horizontal_centered(|ui| {
-                    ui.add_space(6.0);
-                    let brand_width = if mini { 30.0 } else { 77.0 };
+                    // 10 px gutter on the left; the divider below is painted
+                    // the same distance past the label so both sides match.
+                    ui.add_space(10.0);
+                    // The brand block is measured instead of hard-coded: the
+                    // old 77 px box was narrower than the logo plus "Kodemo"
+                    // at this display size, so the label ran into the divider
+                    // and the icon looked off-centre.
+                    let label = "Kodemo";
+                    let label_font = theme::display_font(13.0);
+                    let label_width = if mini {
+                        0.0
+                    } else {
+                        ui.painter()
+                            .layout_no_wrap(label.to_owned(), label_font.clone(), palette.fg)
+                            .size()
+                            .x
+                    };
+                    // No horizontal margin around the mark and the label: the
+                    // group sits flush inside the bar's own gutter.
+                    let logo_size = 18.0;
+                    let left_pad = 0.0;
+                    let logo_gap = 6.0;
+                    let right_pad = 0.0;
+                    let brand_width = if mini {
+                        logo_size
+                    } else {
+                        left_pad + logo_size + logo_gap + label_width + right_pad
+                    };
                     let (brand_rect, brand) = ui.allocate_exact_size(
                         Vec2::new(brand_width, 26.0),
                         Sense::click_and_drag(),
@@ -3852,11 +4032,11 @@ impl KodemoApp {
                     }
                     if brand.hovered() {
                         ui.painter()
-                            .rect_filled(brand_rect, 6.0, palette.hover);
+                            .rect_filled(brand_rect, button_radius(ui), palette.hover);
                     }
                     let logo_rect = egui::Rect::from_center_size(
-                        Pos2::new(brand_rect.left() + 14.0, brand_rect.center().y),
-                        Vec2::splat(17.0),
+                        Pos2::new(brand_rect.left() + left_pad + logo_size * 0.5, brand_rect.center().y),
+                        Vec2::splat(logo_size),
                     );
                     if let Some(texture) = &logo {
                         ui.painter().image(
@@ -3870,16 +4050,31 @@ impl KodemoApp {
                     }
                     if !mini {
                         ui.painter().text(
-                            Pos2::new(brand_rect.left() + 27.0, brand_rect.center().y),
+                            Pos2::new(
+                                brand_rect.left() + left_pad + logo_size + logo_gap,
+                                brand_rect.center().y,
+                            ),
                             Align2::LEFT_CENTER,
-                            "Kodemo",
-                            theme::display_font(13.5),
+                            label,
+                            label_font,
                             palette.fg,
                         );
                     }
-                    ui.add_space(3.0);
-                    ui.separator();
-                    ui.add_space(4.0);
+                    // The divider is painted at a measured position so the
+                    // gap after the label matches the 2 px gutter before the
+                    // logo; the Separator widget's own spacing made the right
+                    // margin several times wider than the left one.
+                    let item_gap = ui.spacing().item_spacing.x;
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    let divider_x = brand_rect.right() + 10.0;
+                    ui.add_space((divider_x - ui.cursor().min.x).max(0.0));
+                    ui.painter().vline(
+                        divider_x.round() + 0.5,
+                        ui.max_rect().y_range(),
+                        ui.visuals().widgets.noninteractive.bg_stroke,
+                    );
+                    ui.add_space(6.0);
+                    ui.spacing_mut().item_spacing.x = item_gap;
 
                     if mini {
                         ui.menu_button("☰", |ui| {
@@ -3935,7 +4130,11 @@ impl KodemoApp {
                             } else {
                                 palette.panel_alt
                             };
-                            ui.painter().rect_filled(search_rect, 5.0, search_fill);
+                            ui.painter().rect_filled(
+                                search_rect,
+                                (self.settings.ui_roundness as f32 * 0.7).max(2.0),
+                                search_fill,
+                            );
                             let glyph_rect = egui::Rect::from_center_size(
                                 Pos2::new(search_rect.left() + 13.0, search_rect.center().y),
                                 Vec2::splat(12.0),
@@ -4187,6 +4386,14 @@ impl KodemoApp {
             .frame(Frame::NONE.fill(palette.statusbar))
             .show(ctx, |ui| {
                 let fg = if palette.dark { Color32::from_gray(230) } else { Color32::from_rgb(245, 245, 245) };
+                // Hairline over the status bar separates it from the editor
+                // without a heavy divider (Bootstrap-style chrome).
+                let status_rect = ui.max_rect();
+                ui.painter().hline(
+                    status_rect.x_range(),
+                    status_rect.top() + 0.5,
+                    Stroke::new(1.0_f32, palette.border),
+                );
                 ui.horizontal_centered(|ui| {
                     ui.add_space(6.0);
                     inline_icon(ui, Icon::Branch, 15.0, fg);
@@ -4559,11 +4766,16 @@ impl KodemoApp {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.add_space(pad);
+            // A wrapping field instead of a single line: a long symbol or
+            // path stays visible and breaks mid-word, where the old field
+            // scrolled the beginning out of view.
             let response = ui.add(
-                TextEdit::singleline(&mut self.search.query)
+                TextEdit::multiline(&mut self.search.query)
+                    .id_salt("kodemo-search-query")
                     .hint_text(t(lang, "Search in files", "Pesquisar nos arquivos"))
                     .font(FontId::proportional(12.5))
                     .desired_width(f32::INFINITY)
+                    .desired_rows(1)
                     .margin(Margin::symmetric(7, 5)),
             );
             if self.search.focus {
@@ -4571,6 +4783,10 @@ impl KodemoApp {
                 self.search.focus = false;
             }
             if response.changed() {
+                // Keep it a single search term even though the widget wraps.
+                if self.search.query.contains('\n') {
+                    self.search.query = self.search.query.replace('\n', " ");
+                }
                 self.search.last_started.clear();
                 self.search.rx = None;
                 self.search.searching = false;
@@ -4748,7 +4964,7 @@ impl KodemoApp {
                                 .size(11.0),
                         )
                         .fill(palette.accent)
-                        .corner_radius(4.0),
+                        .corner_radius(button_radius(ui)),
                     )
                     .clicked()
                 {
@@ -4802,7 +5018,8 @@ impl KodemoApp {
                         Sense::click(),
                     );
                     if response.hovered() {
-                        ui.painter().rect_filled(rect, 0.0, palette.hover);
+                        ui.painter()
+                            .rect_filled(rect, button_radius(ui), palette.hover);
                     }
                     ui.painter().text(
                         Pos2::new(rect.left() + pad, rect.center().y),
@@ -4874,7 +5091,7 @@ impl KodemoApp {
                     ui.add_space(4.0);
                     Frame::NONE
                         .fill(palette.panel_alt)
-                        .corner_radius(6.0)
+                        .corner_radius(button_radius(ui))
                         .outer_margin(Margin::symmetric(pad as i8, 0))
                         .inner_margin(Margin::symmetric(10, 9))
                         .show(ui, |ui| {
@@ -4885,7 +5102,7 @@ impl KodemoApp {
                                 );
                                 ui.painter().rect_filled(
                                     rect,
-                                    5.0,
+                                    button_radius(ui),
                                     theme::alpha(palette.accent, 30),
                                 );
                                 icons::draw(
@@ -5059,7 +5276,7 @@ impl KodemoApp {
         ui.add_space(6.0);
         Frame::NONE
             .fill(palette.panel_alt)
-            .corner_radius(6.0)
+            .corner_radius(button_radius(ui))
             .outer_margin(Margin::symmetric(pad as i8, 0))
             .inner_margin(Margin::symmetric(10, 9))
             .show(ui, |ui| {
@@ -5175,7 +5392,7 @@ impl KodemoApp {
                                     .size(10.5),
                                 )
                                 .fill(palette.accent)
-                                .corner_radius(4.0),
+                                .corner_radius(button_radius(ui)),
                             )
                             .clicked()
                         {
@@ -5218,7 +5435,7 @@ impl KodemoApp {
                         .add(
                             egui::Button::new(RichText::new(label).size(10.5))
                                 .fill(palette.accent)
-                                .corner_radius(5.0),
+                                .corner_radius(button_radius(ui)),
                         )
                         .clicked()
                     {
@@ -5307,7 +5524,7 @@ impl KodemoApp {
                                 .size(10.0),
                         )
                         .fill(palette.panel_alt)
-                        .corner_radius(5.0),
+                        .corner_radius(button_radius(ui)),
                     )
                     .clicked()
                 {
@@ -5383,7 +5600,7 @@ impl KodemoApp {
             Frame::NONE
                 .fill(palette.panel_alt)
                 .stroke(Stroke::new(1.0_f32, theme::alpha(palette.accent, 120)))
-                .corner_radius(8.0)
+                .corner_radius(button_radius(ui))
                 .outer_margin(Margin::symmetric(pad as i8, 0))
                 .inner_margin(Margin::symmetric(9, 8))
                 .show(ui, |ui| {
@@ -5426,7 +5643,7 @@ impl KodemoApp {
                                         .color(palette.accent_fg),
                                 )
                                 .fill(palette.accent)
-                                .corner_radius(5.0),
+                                .corner_radius(button_radius(ui)),
                             )
                             .clicked()
                         {
@@ -5439,7 +5656,7 @@ impl KodemoApp {
                                         .size(10.2),
                                 )
                                 .fill(palette.panel)
-                                .corner_radius(5.0),
+                                .corner_radius(button_radius(ui)),
                             )
                             .clicked()
                         {
@@ -5501,9 +5718,14 @@ impl KodemoApp {
                     if ui
                         .add_sized(
                             [room.max(80.0), 26.0],
-                            egui::Button::new(RichText::new(send_label).size(10.0))
-                                .fill(palette.accent)
-                                .corner_radius(5.0),
+                            egui::Button::new(
+                                RichText::new(send_label)
+                                    .size(10.0)
+                                    .strong()
+                                    .color(palette.accent_fg),
+                            )
+                            .fill(palette.accent)
+                            .corner_radius(button_radius(ui)),
                         )
                         .clicked()
                     {
@@ -5527,9 +5749,14 @@ impl KodemoApp {
                 if ui
                     .add_sized(
                         [button_width, 26.0],
-                        egui::Button::new(RichText::new(send_label).size(10.0))
-                            .fill(palette.accent)
-                            .corner_radius(5.0),
+                        egui::Button::new(
+                            RichText::new(send_label)
+                                .size(10.0)
+                                .strong()
+                                .color(palette.accent_fg),
+                        )
+                        .fill(palette.accent)
+                        .corner_radius(button_radius(ui)),
                     )
                     .clicked()
                 {
@@ -5577,7 +5804,7 @@ impl KodemoApp {
                         RichText::new(t(lang, "Restart server", "Reiniciar servidor")).size(10.5),
                     )
                     .fill(palette.panel_alt)
-                    .corner_radius(4.0),
+                    .corner_radius(button_radius(ui)),
                 )
                 .clicked()
             {
@@ -5589,7 +5816,7 @@ impl KodemoApp {
                         RichText::new(t(lang, "AI settings", "Configurações de IA")).size(10.5),
                     )
                     .fill(palette.panel_alt)
-                    .corner_radius(4.0),
+                    .corner_radius(button_radius(ui)),
                 )
                 .clicked()
             {
@@ -5613,17 +5840,15 @@ impl KodemoApp {
     fn show_bottom_panel(&mut self, ctx: &egui::Context) {
         let palette = self.palette.clone();
         let lang = self.lang();
-        let slide_time = if self.settings.animations { 0.26 } else { 0.0 };
+        // Exactly the sidebar's motion: same duration, same cubic-out curve
+        // and no opacity fade, so both panels feel like one material.
+        let slide_time = if self.settings.animations { 0.18 } else { 0.0 };
         let slide_t = if slide_time > 0.0 {
-            // Smootherstep accelerates and decelerates with continuous
-            // curvature, so the panel has no visible kick at either end. The
-            // previous sin_in_out curve lingered at the start of both the
-            // opening and the closing slide.
             ctx.animate_bool_with_time_and_easing(
                 Id::new("kodemo-bottom-slide"),
                 self.show_panel,
                 slide_time,
-                |t| t * t * t * (t * (t * 6.0 - 15.0) + 10.0),
+                egui::emath::easing::cubic_out,
             )
         } else if self.show_panel {
             1.0
@@ -5671,12 +5896,6 @@ impl KodemoApp {
                         .max_rect(body_rect)
                         .layout(Layout::top_down(Align::Min)),
                     |ui| {
-                        if animating {
-                            // Fade in step with the height curve instead of
-                            // reaching full opacity halfway: an early pop made
-                            // the remaining slide look like a separate motion.
-                            ui.set_opacity(slide_t);
-                        }
                         ui.spacing_mut().item_spacing.y = 2.0;
                 ui.horizontal(|ui| {
                     ui.add_space(7.0);
@@ -5692,7 +5911,7 @@ impl KodemoApp {
                             .color(if active { palette.fg } else { palette.fg_faint });
                         let mut button = egui::Button::new(text)
                             .frame(false)
-                            .corner_radius(3.0)
+                            .corner_radius(button_radius(ui))
                             .min_size(Vec2::new(0.0, 24.0));
                         if active {
                             button = button.fill(palette.panel_alt);
@@ -6061,7 +6280,7 @@ impl KodemoApp {
                                     .color(palette.accent_fg),
                             )
                             .fill(palette.accent)
-                            .corner_radius(4.0),
+                            .corner_radius(button_radius(ui)),
                         )
                         .clicked()
                     {
@@ -6131,7 +6350,7 @@ impl KodemoApp {
                                         .color(palette.accent_fg),
                                 )
                                 .fill(palette.accent)
-                                .corner_radius(4.0),
+                                .corner_radius(button_radius(ui)),
                             )
                             .clicked()
                         {
@@ -6149,7 +6368,7 @@ impl KodemoApp {
                                     .size(11.0),
                                 )
                                 .fill(palette.panel_alt)
-                                .corner_radius(4.0),
+                                .corner_radius(button_radius(ui)),
                             )
                             .clicked()
                         {
@@ -6500,6 +6719,7 @@ impl KodemoApp {
                                         ui.spacing_mut().item_spacing.x = 1.0;
                                         for (index, doc_id, title, modified, color) in &tabs {
                                             let active = *index == self.active;
+                                            let radius = self.settings.ui_roundness;
                                             let fill = if active {
                                                 palette.tab_active
                                             } else {
@@ -6508,8 +6728,8 @@ impl KodemoApp {
                                             let frame = Frame::NONE
                                                 .fill(fill)
                                                 .corner_radius(CornerRadius {
-                                                    nw: 6,
-                                                    ne: 6,
+                                                    nw: radius,
+                                                    ne: radius,
                                                     sw: 0,
                                                     se: 0,
                                                 })
@@ -6550,7 +6770,7 @@ impl KodemoApp {
                                                                         }),
                                                                 )
                                                                 .frame(false)
-                                                                .corner_radius(0.0),
+                                                                .corner_radius(button_radius(ui)),
                                                             );
                                                             if label.clicked() {
                                                                 activate = Some(*index);
@@ -6569,6 +6789,21 @@ impl KodemoApp {
                                                         });
                                                     });
                                                 });
+                                            // A translucent accent wash on hover
+                                            // reads as a hover state without
+                                            // touching the label underneath.
+                                            if !active && frame.response.hovered() {
+                                                ui.painter().rect_filled(
+                                                    frame.response.rect,
+                                                    CornerRadius {
+                                                        nw: radius,
+                                                        ne: radius,
+                                                        sw: 0,
+                                                        se: 0,
+                                                    },
+                                                    theme::alpha(palette.accent, 18),
+                                                );
+                                            }
                                             if active {
                                                 active_rect = Some(frame.response.rect);
                                             }
@@ -6858,10 +7093,16 @@ impl KodemoApp {
                         [width, height],
                         &pixels,
                     );
+                    // Mipmapped upload: the full-resolution image is only
+                    // sharp if minification is filtered too, otherwise large
+                    // photos shimmer and look compressed while scrolling.
                     let texture = ui.ctx().load_texture(
                         format!("kodemo-media:{}", path.display()),
                         image,
-                        egui::TextureOptions::LINEAR,
+                        egui::TextureOptions {
+                            mipmap_mode: Some(egui::TextureFilter::Linear),
+                            ..Default::default()
+                        },
                     );
                     self.media_texture = Some((
                         path.clone(),
@@ -6898,7 +7139,7 @@ impl KodemoApp {
                     let max_width = (ui.available_width() - 36.0).clamp(160.0, 900.0);
                     if kind == crate::preview::Kind::Audio {
                         let playing = self.media_audio.is_some();
-                        preview::popup_frame(&palette).show(ui, |ui| {
+                        preview::popup_frame(&palette).corner_radius(ui.style().visuals.window_corner_radius).show(ui, |ui| {
                             ui.set_width(max_width.min(520.0));
                             ui.horizontal(|ui| {
                                 let (play_rect, play) = ui.allocate_exact_size(
@@ -7036,8 +7277,18 @@ impl KodemoApp {
         let mut caret_anchor: Option<Pos2> = None;
         let mut editor_focused = false;
         // Kept for one frame so a single typed character can be paired with its
-        // closing bracket, quote or HTML tag.
-        let previous_text = if self.settings.auto_close {
+        // closing bracket, quote or HTML tag. Only cloned when a text event
+        // actually arrived: copying the whole document every frame was a
+        // measurable chunk of CPU (and heap churn) on large files.
+        let typing = ui.input(|i| {
+            i.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Text(_) | egui::Event::Paste(_)
+                )
+            })
+        });
+        let previous_text = if self.settings.auto_close && typing {
             Some(text.clone())
         } else {
             None
@@ -7128,6 +7379,41 @@ impl KodemoApp {
                                 self.highlight_cache = cache;
                                 edited = output.response.changed();
                                 editor_focused = output.response.has_focus();
+                                // Selecting with the mouse past the top or bottom
+                                // edge keeps scrolling while the button stays
+                                // held, so a drag can reach text outside the
+                                // visible area (and extend the selection there).
+                                // Speed ramps with how far past the edge the
+                                // pointer is.
+                                if output.response.drag_started() {
+                                    self.editor_selecting = true;
+                                }
+                                if self.editor_selecting
+                                    && !ui.ctx().input(|i| i.pointer.primary_down())
+                                {
+                                    self.editor_selecting = false;
+                                }
+                                if self.editor_selecting {
+                                    if let Some(pointer) = ui.ctx().pointer_interact_pos() {
+                                        let clip = output.text_clip_rect;
+                                        let edge = 26.0;
+                                        let speed = if pointer.y < clip.top() + edge {
+                                            let over = ((clip.top() + edge - pointer.y) / edge)
+                                                .clamp(0.0, 2.0);
+                                            14.0 + over * 30.0
+                                        } else if pointer.y > clip.bottom() - edge {
+                                            let over = ((pointer.y - (clip.bottom() - edge)) / edge)
+                                                .clamp(0.0, 2.0);
+                                            -(14.0 + over * 30.0)
+                                        } else {
+                                            0.0
+                                        };
+                                        if speed != 0.0 {
+                                            ui.scroll_with_delta(Vec2::new(0.0, speed));
+                                            ui.ctx().request_repaint();
+                                        }
+                                    }
+                                }
                                 let menu_response = output.response.clone();
                                 menu_response.context_menu(|ui| {
                                     ui.set_min_width(170.0);
@@ -7324,10 +7610,11 @@ impl KodemoApp {
                                                 text_rect.bottom(),
                                             ),
                                         );
-                                        painter.rect_filled(block, 6.0, palette.editor);
+                                        let ghost_radius = button_radius(ui);
+                                        painter.rect_filled(block, ghost_radius, palette.editor);
                                         painter.rect_stroke(
                                             block,
-                                            6.0,
+                                            ghost_radius,
                                             Stroke::new(
                                                 1.0_f32,
                                                 theme::alpha(palette.accent, 120),
@@ -7380,7 +7667,7 @@ impl KodemoApp {
                                                         1.0_f32,
                                                         palette.border_strong,
                                                     ))
-                                                    .corner_radius(6)
+                                                    .corner_radius(ui.style().visuals.window_corner_radius)
                                                     .inner_margin(Margin::symmetric(4, 3))
                                                     .show(ui, |ui| {
                                                         ui.horizontal(|ui| {
@@ -7670,40 +7957,111 @@ impl KodemoApp {
                         .color(palette.fg_muted),
                 );
             }
-            ui.add_space(12.0);
+            ui.add_space(10.0);
             if !recent_files.is_empty() || !recent_folders.is_empty() {
+                // Centre the whole recent group: measure the widest row and
+                // the heading pair, then draw both inside one centred block so
+                // the section lines up with the centred start-page hero
+                // instead of hugging the window edge.
+                let row_font = FontId::proportional(11.0);
+                let mut block_width: f32 = 0.0;
+                for file in recent_files.iter().take(6) {
+                    let path = PathBuf::from(file);
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(file);
+                    let row = format!("{}  {}", name, util::shorten_path(&path, 44));
+                    block_width = block_width.max(
+                        ui.painter()
+                            .layout_no_wrap(row, row_font.clone(), palette.fg_muted)
+                            .size()
+                            .x
+                            + 22.0,
+                    );
+                }
+                for folder in recent_folders.iter().take(4) {
+                    let path = PathBuf::from(folder);
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(folder);
+                    let row = format!("{}  {}", name, util::shorten_path(&path, 44));
+                    block_width = block_width.max(
+                        ui.painter()
+                            .layout_no_wrap(row, row_font.clone(), palette.fg_faint)
+                            .size()
+                            .x
+                            + 22.0,
+                    );
+                }
+                let block_width = block_width.min(ui.available_width()).max(80.0);
+                let block_left = ((ui.available_width() - block_width) * 0.5).max(0.0);
+                let recent_label = t(lang, "Recent", "Recentes");
+                let close_label = t(lang, "Close All", "Fechar tudo");
+                let header_width = ui
+                    .painter()
+                    .layout_no_wrap(
+                        recent_label.to_owned(),
+                        FontId::proportional(10.0),
+                        palette.fg_faint,
+                    )
+                    .size()
+                    .x
+                    + 8.0
+                    + ui
+                        .painter()
+                        .layout_no_wrap(
+                            close_label.to_owned(),
+                            FontId::proportional(10.0),
+                            palette.fg_faint,
+                        )
+                        .size()
+                        .x;
+                let header_left = block_left + ((block_width - header_width) * 0.5).max(0.0);
+                // One 16 px row puts "Recent" and "Close All" on the same
+                // baseline; before this the button's own padding made the row
+                // taller and pushed the first entry down.
                 ui.allocate_ui_with_layout(
-                    Vec2::new(ui.available_width(), 18.0),
+                    Vec2::new(ui.available_width(), 16.0),
                     Layout::left_to_right(Align::Center),
                     |ui| {
+                        ui.add_space(header_left);
                         ui.label(
-                            RichText::new(t(lang, "Recent", "Recentes"))
+                            RichText::new(recent_label)
                                 .size(10.0)
                                 .color(palette.fg_faint),
                         );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(t(lang, "Close All", "Fechar tudo"))
-                                            .size(9.8)
-                                            .color(palette.fg_faint),
-                                    )
-                                    .frame(false),
+                        // Keep the action next to the heading instead of
+                        // parking it at the far edge of a wide window. It is a
+                        // label rather than a framed button so both texts use
+                        // the same font metrics and share one baseline; the
+                        // button's padding used to sit it a pixel or two low.
+                        ui.add_space(8.0);
+                        if ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(close_label)
+                                        .size(10.0)
+                                        .color(palette.fg_faint),
                                 )
-                                .on_hover_text(t(
-                                    lang,
-                                    "Forget every recent file and folder",
-                                    "Esquecer todos os arquivos e pastas recentes",
-                                ))
-                                .clicked()
-                            {
-                                command = Some(Command::ClearRecent);
-                            }
-                        });
+                                .sense(Sense::click()),
+                            )
+                            .on_hover_text(t(
+                                lang,
+                                "Forget every recent file and folder",
+                                "Esquecer todos os arquivos e pastas recentes",
+                            ))
+                            .clicked()
+                        {
+                            command = Some(Command::ClearRecent);
+                        }
                     },
                 );
-                ui.add_space(2.0);
+                ui.add_space(4.0);
+                // Keep the list tight: a 1 px gap between 17 px rows reads as
+                // one group instead of a stack of floating entries.
+                ui.spacing_mut().item_spacing = Vec2::new(2.0, 1.0);
                 for file in recent_files.iter().take(6) {
                     let path = PathBuf::from(file);
                     let name = path
@@ -7712,28 +8070,55 @@ impl KodemoApp {
                         .unwrap_or(file)
                         .to_owned();
                     ui.allocate_ui_with_layout(
-                        Vec2::new(ui.available_width(), 20.0),
+                        Vec2::new(ui.available_width(), 17.0),
                         Layout::left_to_right(Align::Center),
                         |ui| {
+                            // Keep the remove control right next to the name:
+                            // the default 8 px item gap plus an extra spacer made
+                            // the row look like two unrelated widgets.
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            ui.add_space(block_left);
                             let row = format!(
                                 "{}  {}",
                                 name,
                                 util::shorten_path(&path, 44)
                             );
-                            if ui
-                                .add(
-                                    egui::Label::new(
-                                        RichText::new(row)
-                                            .size(11.0)
-                                            .color(palette.fg_muted),
-                                    )
-                                    .sense(Sense::click()),
+                            // Size the clickable label to its text instead of
+                            // the full row, so the remove button stays beside
+                            // the name and long paths truncate instead.
+                            let color = palette.fg_muted;
+                            let text_width = ui
+                                .painter()
+                                .layout_no_wrap(
+                                    row.clone(),
+                                    FontId::proportional(11.0),
+                                    color,
                                 )
-                                .clicked()
-                            {
+                                .size()
+                                .x;
+                            let width = text_width
+                                .min((ui.available_width() - 22.0).max(40.0));
+                            let clicked = ui
+                                .allocate_ui_with_layout(
+                                    Vec2::new(width, 17.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(row)
+                                                    .size(11.0)
+                                                    .color(color),
+                                            )
+                                            .truncate()
+                                            .sense(Sense::click()),
+                                        )
+                                        .clicked()
+                                    },
+                                )
+                                .inner;
+                            if clicked {
                                 open = Some(path.clone());
                             }
-                            ui.add_space(2.0);
                             if small_icon_button(
                                 ui,
                                 Icon::Close,
@@ -7755,28 +8140,49 @@ impl KodemoApp {
                         .unwrap_or(folder)
                         .to_owned();
                     ui.allocate_ui_with_layout(
-                        Vec2::new(ui.available_width(), 20.0),
+                        Vec2::new(ui.available_width(), 17.0),
                         Layout::left_to_right(Align::Center),
                         |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            ui.add_space(block_left);
                             let row = format!(
                                 "{}  {}",
                                 name,
                                 util::shorten_path(&path, 44)
                             );
-                            if ui
-                                .add(
-                                    egui::Label::new(
-                                        RichText::new(row)
-                                            .size(11.0)
-                                            .color(palette.fg_faint),
-                                    )
-                                    .sense(Sense::click()),
+                            let color = palette.fg_faint;
+                            let text_width = ui
+                                .painter()
+                                .layout_no_wrap(
+                                    row.clone(),
+                                    FontId::proportional(11.0),
+                                    color,
                                 )
-                                .clicked()
-                            {
+                                .size()
+                                .x;
+                            let width = text_width
+                                .min((ui.available_width() - 22.0).max(40.0));
+                            let clicked = ui
+                                .allocate_ui_with_layout(
+                                    Vec2::new(width, 17.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(row)
+                                                    .size(11.0)
+                                                    .color(color),
+                                            )
+                                            .truncate()
+                                            .sense(Sense::click()),
+                                        )
+                                        .clicked()
+                                    },
+                                )
+                                .inner;
+                            if clicked {
                                 command = Some(Command::OpenRecentFolder(folder.clone()));
                             }
-                            ui.add_space(2.0);
                             if small_icon_button(
                                 ui,
                                 Icon::Close,
@@ -8029,7 +8435,7 @@ impl KodemoApp {
                 Frame::popup(ctx.style().as_ref())
                     .fill(palette.panel)
                     .stroke(Stroke::new(1.0_f32, palette.border_strong))
-                    .corner_radius(8)
+                    .corner_radius(ui.style().visuals.window_corner_radius)
                     .inner_margin(Margin::symmetric(6, 5))
                     .show(ui, |ui| {
                         ui.set_width(width - 12.0);
@@ -8110,6 +8516,74 @@ impl KodemoApp {
                                     );
                                 }
                             });
+                        for (index, item) in items.iter().enumerate() {
+                            let (rect, response) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), row_height),
+                                Sense::click(),
+                            );
+                            if response.hovered() {
+                                hovered = Some(index);
+                            }
+                            if response.clicked() {
+                                clicked = Some(index);
+                            }
+                            let fill = if index == selected {
+                                theme::alpha(palette.accent, 26)
+                            } else if response.hovered() {
+                                palette.hover
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            let painter = ui.painter();
+                            if fill != Color32::TRANSPARENT {
+                                painter.rect_filled(rect, button_radius(ui), fill);
+                            }
+                            let marker = egui::Rect::from_center_size(
+                                Pos2::new(rect.left() + 11.0, rect.center().y),
+                                Vec2::splat(6.0),
+                            );
+                            painter.circle_filled(
+                                marker.center(),
+                                2.6,
+                                if item.keyword { palette.accent } else { palette.fg_faint },
+                            );
+                            let font = FontId::monospace(11.8);
+                            let shown = item.label.as_deref().unwrap_or(&item.text);
+                            let matched_count = prefix
+                                .chars()
+                                .count()
+                                .min(shown.chars().count());
+                            let matched: String =
+                                shown.chars().take(matched_count).collect();
+                            let rest: String = shown.chars().skip(matched_count).collect();
+                            let matched_galley = painter.layout_no_wrap(
+                                matched,
+                                font.clone(),
+                                palette.accent,
+                            );
+                            let rest_galley =
+                                painter.layout_no_wrap(rest, font.clone(), palette.fg);
+                            let text_x = rect.left() + 22.0;
+                            let text_y =
+                                rect.center().y - matched_galley.size().y * 0.5;
+                            painter.galley(
+                                Pos2::new(text_x, text_y),
+                                matched_galley.clone(),
+                                palette.accent,
+                            );
+                            painter.galley(
+                                Pos2::new(text_x + matched_galley.size().x, text_y),
+                                rest_galley,
+                                palette.fg,
+                            );
+                            painter.text(
+                                Pos2::new(rect.right() - 4.0, rect.center().y),
+                                Align2::RIGHT_CENTER,
+                                item.detail,
+                                FontId::proportional(8.8),
+                                palette.fg_faint,
+                            );
+                        }
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new(if has_ghost {
@@ -8176,6 +8650,271 @@ impl KodemoApp {
         );
     }
 
+    /// Ask the local model to review the whole open file. Unlike the inline
+    /// ghost, this can propose insertions and deletions on any line.
+    fn request_file_review(&mut self) {
+        if !self.settings.ghost || !self.settings.ai_enabled {
+            self.set_status(
+                t(
+                    self.lang(),
+                    "Enable Local AI and ghost suggestions first.",
+                    "Ative a IA local e as sugestões fantasma primeiro.",
+                ),
+                StatusKind::Warning,
+            );
+            return;
+        }
+        let Some(doc) = self.docs.get(self.active) else {
+            self.set_status(
+                t(self.lang(), "No file open", "Nenhum arquivo aberto"),
+                StatusKind::Warning,
+            );
+            return;
+        };
+        if doc.media.is_some() {
+            return;
+        }
+        let (text, language) = (doc.text.clone(), doc.language);
+        // Red lines from a previous review no longer describe this answer.
+        self.review_marked = false;
+        self.ai_underlines.clear();
+        if self.ai.request_file_review(&text, language, &self.settings) {
+            self.set_status(
+                t(
+                    self.lang(),
+                    "Qwen is reviewing the file…",
+                    "Qwen está revisando o arquivo…",
+                ),
+                StatusKind::Info,
+            );
+        } else {
+            self.set_status(
+                t(
+                    self.lang(),
+                    "The AI is not ready. Enable Local AI first.",
+                    "A IA não está pronta. Ative a IA local primeiro.",
+                ),
+                StatusKind::Warning,
+            );
+        }
+    }
+
+    /// Apply a whole-file review atomically: every edit is resolved against
+    /// the original line list, so line numbers never shift while applying.
+    fn apply_file_review(&mut self) {
+        let Some(review) = self.ai.file_review.take() else {
+            return;
+        };
+        let Some(doc) = self.docs.get_mut(self.active) else {
+            return;
+        };
+        if review.edits.is_empty() {
+            return;
+        }
+        let mut lines: Vec<Option<String>> = doc
+            .text
+            .lines()
+            .map(|line| Some(line.to_owned()))
+            .collect();
+        for edit in &review.edits {
+            if edit.line < lines.len() {
+                lines[edit.line] = edit.text.clone();
+            }
+        }
+        let mut rebuilt: Vec<String> = lines.into_iter().flatten().collect();
+        if doc.text.ends_with('\n') {
+            rebuilt.push(String::new());
+        }
+        doc.text = rebuilt.join("\n");
+        doc.cursor_char = 0;
+        doc.pending_cursor = Some(0);
+        doc.last_edit = Instant::now();
+        self.ai.suggestion = None;
+        self.invalidate_editor();
+        self.set_status(
+            t(
+                self.lang(),
+                "AI changes applied",
+                "Alterações da IA aplicadas",
+            ),
+            StatusKind::Success,
+        );
+    }
+
+    /// Floating card with the proposed whole-file changes.
+    fn show_file_review(&mut self, ctx: &egui::Context) {
+        let Some(review) = self.ai.file_review.clone() else {
+            return;
+        };
+        if self.overlay_open(ctx) {
+            return;
+        }
+        let palette = self.palette.clone();
+        let lang = self.lang();
+        let lines: Vec<String> = self
+            .docs
+            .get(self.active)
+            .map(|doc| doc.text.lines().map(str::to_owned).collect())
+            .unwrap_or_default();
+        let mut accept = false;
+        let mut dismiss = false;
+        let screen = ctx.screen_rect();
+        let width = 360.0_f32.min(screen.width() - 40.0);
+        egui::Area::new(Id::new("kodemo-file-review"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::new(
+                (screen.right() - width - 18.0).max(8.0),
+                screen.top() + 46.0,
+            ))
+            .constrain(true)
+            .show(ctx, |ui| {
+                Frame::popup(ctx.style().as_ref())
+                    .fill(palette.panel)
+                    .stroke(Stroke::new(1.0_f32, palette.border_strong))
+                    .corner_radius(ui.style().visuals.window_corner_radius)
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(width - 24.0);
+                        ui.horizontal(|ui| {
+                            icons::draw(
+                                ui.painter(),
+                                egui::Rect::from_center_size(
+                                    ui.cursor().min + Vec2::new(8.0, 8.0),
+                                    Vec2::splat(14.0),
+                                ),
+                                Icon::Sparkle,
+                                palette.accent,
+                                1.2,
+                            );
+                            ui.add_space(20.0);
+                            ui.label(
+                                RichText::new(t(lang, "PROPOSED CHANGES", "ALTERAÇÕES PROPOSTAS"))
+                                    .size(9.6)
+                                    .strong()
+                                    .color(palette.fg_faint),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if small_icon_button(ui, Icon::Close, &palette, t(lang, "Dismiss", "Descartar")).clicked() {
+                                    dismiss = true;
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(t(
+                                lang,
+                                "Qwen read the whole file. Lines it would change are marked red in the editor; the green line is the correction. Nothing changes until you accept.",
+                                "O Qwen leu o arquivo inteiro. As linhas que ele mudaria ficam vermelhas no editor; a linha verde é a correção. Nada muda até você aceitar.",
+                            ))
+                            .size(9.8)
+                            .color(palette.fg_muted),
+                        );
+                        ui.add_space(6.0);
+                        if review.edits.is_empty() {
+                            ui.label(
+                                RichText::new(t(
+                                    lang,
+                                    "No file-wide suggestions right now.",
+                                    "Nenhuma sugestão para o arquivo agora.",
+                                ))
+                                .size(10.2)
+                                .color(palette.fg_faint),
+                            );
+                        }
+                        for edit in review.edits.iter().take(6) {
+                            let preview = edit.text.as_deref().map(str::to_owned).unwrap_or_else(|| {
+                                t(lang, "delete this line", "excluir esta linha").to_owned()
+                            });
+                            let deleting = edit.text.is_none();
+                            Frame::NONE
+                                .fill(if deleting {
+                                    theme::alpha(palette.error, 20)
+                                } else {
+                                    palette.panel_alt
+                                })
+                                .corner_radius(button_radius(ui))
+                                .inner_margin(Margin::symmetric(8, 5))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} {}",
+                                                t(lang, "Line", "Linha"),
+                                                edit.line + 1
+                                            ))
+                                            .size(9.0)
+                                            .strong()
+                                            .color(palette.fg_faint),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new(util::trimmed_center(&preview, 44))
+                                                .size(10.0)
+                                                .monospace()
+                                                // Green is the fix, red is what
+                                                // the current code gets.
+                                                .color(if deleting {
+                                                    palette.error
+                                                } else {
+                                                    palette.success
+                                                }),
+                                        )
+                                        .on_hover_text(preview.clone());
+                                    });
+                                    if let Some(original) = lines.get(edit.line) {
+                                        ui.label(
+                                            RichText::new(util::trimmed_center(original, 52))
+                                                .size(8.8)
+                                                .monospace()
+                                                .color(palette.error)
+                                                .strikethrough(),
+                                        );
+                                    }
+                                });
+                            ui.add_space(3.0);
+                        }
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            let accept_enabled = !review.edits.is_empty();
+                            if ui
+                                .add_enabled(
+                                    accept_enabled,
+                                    egui::Button::new(
+                                        RichText::new(t(lang, "Accept all", "Aceitar tudo"))
+                                            .size(10.4)
+                                            .color(palette.accent_fg),
+                                    )
+                                    .fill(palette.accent)
+                                    .corner_radius(button_radius(ui)),
+                                )
+                                .clicked()
+                            {
+                                accept = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(t(lang, "Dismiss", "Descartar"))
+                                            .size(10.4),
+                                    )
+                                    .fill(palette.panel_alt)
+                                    .corner_radius(button_radius(ui)),
+                                )
+                                .clicked()
+                            {
+                                dismiss = true;
+                            }
+                        });
+                    });
+            });
+        if accept {
+            self.apply_file_review();
+        } else if dismiss || ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.ai.file_review = None;
+        }
+    }
+
     fn auto_save_docs(&mut self) {
         if !self.settings.auto_save {
             return;
@@ -8198,8 +8937,28 @@ impl KodemoApp {
 }
 
 impl KodemoApp {
+    fn set_prompt(&mut self, prompt: PromptDialog) {
+        self.prompt_fading = false;
+        self.prompt = Some(prompt);
+    }
+
+    fn set_confirm(&mut self, dialog: ConfirmDialog) {
+        self.confirm_fading = false;
+        self.confirm = Some(dialog);
+    }
+
     fn show_prompt(&mut self, ctx: &egui::Context) {
         if self.prompt.is_none() {
+            return;
+        }
+        let alpha = self.popup_alpha(
+            ctx,
+            Id::new("kodemo-prompt-dialog"),
+            !self.prompt_fading,
+        );
+        if alpha <= 0.001 {
+            self.prompt = None;
+            self.prompt_fading = false;
             return;
         }
         let palette = self.palette.clone();
@@ -8207,9 +8966,13 @@ impl KodemoApp {
         let mut submit = false;
         let mut cancel = false;
         let modal = Modal::new(Id::new("kodemo-prompt-dialog"))
-            .frame(modal_frame(&palette))
-            .backdrop_color(Color32::from_black_alpha(110))
+            .frame(modal_frame_faded(&palette, alpha, self.settings.ui_roundness))
+            .backdrop_color(Color32::from_black_alpha((110.0 * alpha) as u8))
             .show(ctx, |ui| {
+                ui.set_opacity(alpha);
+                if self.prompt_fading {
+                    ui.disable();
+                }
                 ui.set_width(430.0);
                 let Some(prompt) = self.prompt.as_mut() else {
                     return;
@@ -8272,7 +9035,7 @@ impl KodemoApp {
                                         .color(palette.accent_fg),
                                 )
                                 .fill(palette.accent)
-                                .corner_radius(4.0),
+                                .corner_radius(button_radius(ui)),
                             )
                             .clicked()
                         {
@@ -8285,7 +9048,7 @@ impl KodemoApp {
                                         .color(palette.fg),
                                 )
                                 .fill(palette.panel_alt)
-                                .corner_radius(4.0),
+                                .corner_radius(button_radius(ui)),
                             )
                             .clicked()
                         {
@@ -8301,9 +9064,10 @@ impl KodemoApp {
             cancel = true;
         }
         if cancel {
-            self.prompt = None;
-        } else if submit {
-            if let Some(prompt) = self.prompt.take() {
+            self.prompt_fading = true;
+        } else if submit && !self.prompt_fading {
+            if let Some(prompt) = self.prompt.clone() {
+                self.prompt_fading = true;
                 self.submit_prompt(prompt);
             }
         }
@@ -8333,6 +9097,7 @@ impl KodemoApp {
             return;
         }
         crate::sound::play(crate::sound::Sound::Error);
+        self.missing_tool_fading = false;
         self.missing_tool = Some(MissingTool { tools });
     }
 
@@ -8340,14 +9105,28 @@ impl KodemoApp {
         let Some(missing) = self.missing_tool.as_ref() else {
             return;
         };
+        let alpha = self.popup_alpha(
+            ctx,
+            Id::new("kodemo-missing-tool"),
+            !self.missing_tool_fading,
+        );
+        if alpha <= 0.001 {
+            self.missing_tool = None;
+            self.missing_tool_fading = false;
+            return;
+        }
         let palette = self.palette.clone();
         let lang = self.lang();
         let mut install = false;
         let mut cancel = false;
         Modal::new(Id::new("kodemo-missing-tool"))
-            .frame(modal_frame(&palette))
-            .backdrop_color(Color32::from_black_alpha(120))
+            .frame(modal_frame_faded(&palette, alpha, self.settings.ui_roundness))
+            .backdrop_color(Color32::from_black_alpha((120.0 * alpha) as u8))
             .show(ctx, |ui| {
+                ui.set_opacity(alpha);
+                if self.missing_tool_fading {
+                    ui.disable();
+                }
                 ui.set_width(390.0);
                 ui.label(
                     RichText::new(t(lang, "Missing dependency", "Dependência ausente"))
@@ -8399,7 +9178,7 @@ impl KodemoApp {
                                     .color(palette.accent_fg),
                             )
                             .fill(palette.accent)
-                            .corner_radius(5.0),
+                            .corner_radius(button_radius(ui)),
                         )
                         .clicked()
                     {
@@ -8422,9 +9201,9 @@ impl KodemoApp {
             self.show_panel = true;
             self.panel_tab = PanelTab::Terminal;
             self.terminal.run_command(command);
-            self.missing_tool = None;
+            self.missing_tool_fading = true;
         } else if cancel {
-            self.missing_tool = None;
+            self.missing_tool_fading = true;
         }
     }
 
@@ -8432,6 +9211,16 @@ impl KodemoApp {
         let Some(dialog) = &self.confirm else {
             return;
         };
+        let alpha = self.popup_alpha(
+            ctx,
+            Id::new("kodemo-confirm-dialog"),
+            !self.confirm_fading,
+        );
+        if alpha <= 0.001 {
+            self.confirm = None;
+            self.confirm_fading = false;
+            return;
+        }
         let palette = self.palette.clone();
         let lang = self.lang();
         let kind = dialog.kind.clone();
@@ -8439,9 +9228,13 @@ impl KodemoApp {
         let is_delete = matches!(kind, ConfirmKind::Delete(_));
         let mut action = 0u8;
         let modal = Modal::new(Id::new("kodemo-confirm-dialog"))
-            .frame(modal_frame(&palette))
-            .backdrop_color(Color32::from_black_alpha(110))
+            .frame(modal_frame_faded(&palette, alpha, self.settings.ui_roundness))
+            .backdrop_color(Color32::from_black_alpha((110.0 * alpha) as u8))
             .show(ctx, |ui| {
+                ui.set_opacity(alpha);
+                if self.confirm_fading {
+                    ui.disable();
+                }
                 ui.set_width(420.0);
                 ui.horizontal_top(|ui| {
                     icons::draw(
@@ -8492,7 +9285,7 @@ impl KodemoApp {
                                                 .color(Color32::WHITE),
                                         )
                                         .fill(palette.error)
-                                        .corner_radius(4.0),
+                                        .corner_radius(button_radius(ui)),
                                     )
                                     .clicked()
                                 {
@@ -8505,7 +9298,7 @@ impl KodemoApp {
                                                 .color(palette.fg),
                                         )
                                         .fill(palette.panel_alt)
-                                        .corner_radius(4.0),
+                                        .corner_radius(button_radius(ui)),
                                     )
                                     .clicked()
                                 {
@@ -8520,7 +9313,7 @@ impl KodemoApp {
                                                 .color(palette.accent_fg),
                                         )
                                         .fill(palette.accent)
-                                        .corner_radius(4.0),
+                                        .corner_radius(button_radius(ui)),
                                     )
                                     .clicked()
                                 {
@@ -8533,7 +9326,7 @@ impl KodemoApp {
                                                 .color(palette.fg),
                                         )
                                         .fill(palette.panel_alt)
-                                        .corner_radius(4.0),
+                                        .corner_radius(button_radius(ui)),
                                     )
                                     .clicked()
                                 {
@@ -8560,7 +9353,7 @@ impl KodemoApp {
                                                 .color(palette.accent_fg),
                                         )
                                         .fill(palette.accent)
-                                        .corner_radius(4.0),
+                                        .corner_radius(button_radius(ui)),
                                     )
                                     .clicked()
                                 {
@@ -8573,7 +9366,7 @@ impl KodemoApp {
                                                 .color(palette.fg),
                                         )
                                         .fill(palette.panel_alt)
-                                        .corner_radius(4.0),
+                                        .corner_radius(button_radius(ui)),
                                     )
                                     .clicked()
                                 {
@@ -8600,7 +9393,7 @@ impl KodemoApp {
                                                 .color(palette.accent_fg),
                                         )
                                         .fill(palette.accent)
-                                        .corner_radius(4.0),
+                                        .corner_radius(button_radius(ui)),
                                     )
                                     .clicked()
                                 {
@@ -8613,7 +9406,7 @@ impl KodemoApp {
                                                 .color(palette.fg),
                                         )
                                         .fill(palette.panel_alt)
-                                        .corner_radius(4.0),
+                                        .corner_radius(button_radius(ui)),
                                     )
                                     .clicked()
                                 {
@@ -8642,7 +9435,9 @@ impl KodemoApp {
         if action == 0 {
             return;
         }
-        self.confirm = None;
+        // Keep the dialog data around so it can fade out; it is dropped when
+        // the animation reaches zero in show_confirm.
+        self.confirm_fading = true;
         if action == 3 {
             return;
         }
@@ -8681,7 +9476,12 @@ impl KodemoApp {
     }
 
     fn show_quick_open(&mut self, ctx: &egui::Context) {
-        if !self.quick.open {
+        let alpha = self.popup_alpha(
+            ctx,
+            Id::new("kodemo-quick-open"),
+            self.quick.open,
+        );
+        if alpha <= 0.001 {
             return;
         }
         let palette = self.palette.clone();
@@ -8693,9 +9493,13 @@ impl KodemoApp {
         let mut chosen_file: Option<PathBuf> = None;
         let mut chosen_command: Option<Command> = None;
         let modal = Modal::new(Id::new("kodemo-quick-open"))
-            .frame(modal_frame(&palette))
-            .backdrop_color(Color32::from_black_alpha(100))
+            .frame(modal_frame_faded(&palette, alpha, self.settings.ui_roundness))
+            .backdrop_color(Color32::from_black_alpha((100.0 * alpha) as u8))
             .show(ctx, |ui| {
+                ui.set_opacity(alpha);
+                if !self.quick.open {
+                    ui.disable();
+                }
                 ui.set_width(620.0);
                 let response = ui.add(
                     TextEdit::singleline(&mut self.quick.query)
@@ -8808,7 +9612,10 @@ impl KodemoApp {
                             }
                         }
                     });
-                if ui.input(|i| i.key_pressed(Key::Enter)) && !items.is_empty() {
+                if self.quick.open
+                    && ui.input(|i| i.key_pressed(Key::Enter))
+                    && !items.is_empty()
+                {
                     if let Some((_, _, command, path)) =
                         items.get(self.quick.selected)
                     {
@@ -8833,7 +9640,12 @@ impl KodemoApp {
     }
 
     fn show_settings(&mut self, ctx: &egui::Context) {
-        if !self.settings_open {
+        let alpha = self.popup_alpha(
+            ctx,
+            Id::new("kodemo-settings-dialog"),
+            self.settings_open,
+        );
+        if alpha <= 0.001 {
             return;
         }
         if self.settings_snapshot.is_none() {
@@ -8849,9 +9661,13 @@ impl KodemoApp {
         let mut clear_cache = false;
         let mut reinstall = false;
         let modal = Modal::new(Id::new("kodemo-settings-dialog"))
-            .frame(modal_frame(&palette))
-            .backdrop_color(Color32::from_black_alpha(110))
+            .frame(modal_frame_faded(&palette, alpha, self.settings.ui_roundness))
+            .backdrop_color(Color32::from_black_alpha((110.0 * alpha) as u8))
             .show(ctx, |ui| {
+                ui.set_opacity(alpha);
+                if !self.settings_open {
+                    ui.disable();
+                }
                 ui.set_width(690.0);
                 ui.horizontal(|ui| {
                     icons::draw(
@@ -8921,7 +9737,7 @@ impl KodemoApp {
                                 });
                         });
                         settings_row(ui, t(lang, "Language", "Idioma"), &palette, |ui| {
-                            for value in [Lang::En, Lang::Pt] {
+                            for value in [Lang::En, Lang::Pt, Lang::Es] {
                                 if ui
                                     .selectable_label(
                                         self.settings.lang == value,
@@ -8996,7 +9812,7 @@ impl KodemoApp {
                                             .size(10.5),
                                     )
                                     .fill(palette.panel_alt)
-                                    .corner_radius(4.0),
+                                    .corner_radius(button_radius(ui)),
                                 )
                                 .clicked()
                             {
@@ -9011,7 +9827,7 @@ impl KodemoApp {
                                             .size(10.5),
                                     )
                                     .fill(palette.panel_alt)
-                                    .corner_radius(4.0),
+                                    .corner_radius(button_radius(ui)),
                                 )
                                 .clicked()
                             {
@@ -9028,6 +9844,28 @@ impl KodemoApp {
                                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Decorations(
                                     !self.settings.custom_titlebar,
                                 ));
+                            }
+                        });
+                        settings_row(ui, t(lang, "Corner roundness", "Arredondamento das bordas"), &palette, |ui| {
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut self.settings.ui_roundness, 0..=16)
+                                        .suffix(" px"),
+                                )
+                                .changed()
+                            {
+                                restyle = true;
+                            }
+                        });
+                        settings_row(ui, t(lang, "Shadow intensity", "Intensidade da sombra"), &palette, |ui| {
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut self.settings.ui_shadow, 0..=200)
+                                        .suffix(" %"),
+                                )
+                                .changed()
+                            {
+                                restyle = true;
                             }
                         });
                         settings_row(ui, t(lang, "UI font size", "Tamanho da fonte da interface"), &palette, |ui| {
@@ -9065,7 +9903,7 @@ impl KodemoApp {
                                             .size(10.5),
                                     )
                                     .fill(palette.panel_alt)
-                                    .corner_radius(4.0),
+                                    .corner_radius(button_radius(ui)),
                                 )
                                 .clicked()
                             {
@@ -9250,7 +10088,7 @@ impl KodemoApp {
                                         .size(10.5),
                                     )
                                     .fill(palette.panel_alt)
-                                    .corner_radius(4.0),
+                                    .corner_radius(button_radius(ui)),
                                 )
                                 .clicked()
                             {
@@ -9328,7 +10166,7 @@ impl KodemoApp {
                                             .size(10.5),
                                     )
                                     .fill(palette.panel_alt)
-                                    .corner_radius(4.0),
+                                    .corner_radius(button_radius(ui)),
                                 )
                                 .clicked()
                             {
@@ -9348,7 +10186,7 @@ impl KodemoApp {
                                         .color(palette.error),
                                     )
                                     .fill(palette.panel_alt)
-                                    .corner_radius(4.0),
+                                    .corner_radius(button_radius(ui)),
                                 )
                                 .clicked()
                             {
@@ -9404,7 +10242,7 @@ impl KodemoApp {
                                         .color(palette.accent_fg),
                                 )
                                 .fill(palette.accent)
-                                .corner_radius(4.0),
+                                .corner_radius(button_radius(ui)),
                             )
                             .clicked()
                         {
@@ -9418,7 +10256,7 @@ impl KodemoApp {
                                         .color(palette.fg),
                                 )
                                 .fill(palette.panel_alt)
-                                .corner_radius(4.0),
+                                .corner_radius(button_radius(ui)),
                             )
                             .clicked()
                         {
@@ -9488,6 +10326,17 @@ impl KodemoApp {
         };
         if self.docs.get(self.active).map(|doc| doc.id) != Some(state.doc_id) {
             self.color_pick = None;
+            self.color_pick_fading = false;
+            return;
+        }
+        let alpha = self.popup_alpha(
+            ctx,
+            Id::new("kodemo-color-picker"),
+            !self.color_pick_fading,
+        );
+        if alpha <= 0.001 {
+            self.color_pick = None;
+            self.color_pick_fading = false;
             return;
         }
         let palette = self.palette.clone();
@@ -9512,10 +10361,14 @@ impl KodemoApp {
             .fixed_pos(egui::pos2(x, y))
             .constrain(true)
             .show(ctx, |ui| {
+                ui.set_opacity(alpha);
+                if self.color_pick_fading {
+                    ui.disable();
+                }
                 Frame::popup(ctx.style().as_ref())
                     .fill(palette.panel)
                     .stroke(Stroke::new(1.0_f32, palette.border_strong))
-                    .corner_radius(12)
+                    .corner_radius(ui.style().visuals.window_corner_radius)
                     .inner_margin(Margin::symmetric(11, 10))
                     .show(ui, |ui| {
                         ui.set_width(panel_width - 22.0);
@@ -9525,7 +10378,7 @@ impl KodemoApp {
                                 Vec2::new(22.0, 18.0),
                             );
                             ui.allocate_rect(swatch, Sense::hover());
-                            ui.painter().rect_filled(swatch, 5.0, state.color);
+                            ui.painter().rect_filled(swatch, button_radius(ui), state.color);
                             ui.add_space(4.0);
                             ui.label(
                                 RichText::new(t(lang, "Color", "Cor"))
@@ -9554,7 +10407,7 @@ impl KodemoApp {
                             Vec2::new(ui.available_width(), 42.0),
                             Sense::hover(),
                         );
-                        ui.painter().rect_filled(preview, 8.0, state.color);
+                        ui.painter().rect_filled(preview, button_radius(ui), state.color);
                         let sample = if state.color.r() as u32
                             + state.color.g() as u32
                             + state.color.b() as u32
@@ -9640,11 +10493,11 @@ impl KodemoApp {
                             ] {
                                 let (rect, response) =
                                     ui.allocate_exact_size(Vec2::new(19.0, 19.0), Sense::click());
-                                ui.painter().rect_filled(rect, 5.0, swatch_color);
+                                ui.painter().rect_filled(rect, button_radius(ui), swatch_color);
                                 if state.color == swatch_color {
                                     ui.painter().rect_stroke(
                                         rect.expand(1.5),
-                                        6.0,
+                                        button_radius(ui),
                                         Stroke::new(1.0_f32, palette.accent),
                                         StrokeKind::Outside,
                                     );
@@ -9670,7 +10523,7 @@ impl KodemoApp {
                                             .color(palette.accent_fg),
                                     )
                                     .fill(palette.accent)
-                                    .corner_radius(6.0)
+                                    .corner_radius(button_radius(ui))
                                     .min_size(Vec2::new(76.0, 26.0)),
                                 )
                                 .clicked()
@@ -9692,10 +10545,10 @@ impl KodemoApp {
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             close = true;
         }
-        if ctx.input(|i| i.key_pressed(Key::Enter)) {
+        if !self.color_pick_fading && ctx.input(|i| i.key_pressed(Key::Enter)) {
             apply = true;
         }
-        if state.hovered {
+        if state.hovered && !self.color_pick_fading {
             let pointer = ctx.input(|i| i.pointer.hover_pos());
             if !area.response.hovered()
                 && pointer.is_none_or(|point| point.distance(state.anchor) > 52.0)
@@ -9726,16 +10579,23 @@ impl KodemoApp {
                     }
                 }
             }
-            self.color_pick = None;
+            self.color_pick = Some(state);
+            self.color_pick_fading = true;
         } else if close {
-            self.color_pick = None;
+            self.color_pick = Some(state);
+            self.color_pick_fading = true;
         } else {
             self.color_pick = Some(state);
         }
     }
 
     fn show_design_tools(&mut self, ctx: &egui::Context) {
-        if !self.design_open {
+        let alpha = self.popup_alpha(
+            ctx,
+            Id::new("kodemo-design-tools"),
+            self.design_open,
+        );
+        if alpha <= 0.001 {
             return;
         }
         let palette = self.palette.clone();
@@ -9745,9 +10605,13 @@ impl KodemoApp {
         let mut copy = false;
         let width = (ctx.screen_rect().width() * 0.9).clamp(300.0, 460.0);
         let modal = Modal::new(Id::new("kodemo-design-tools"))
-            .frame(modal_frame(&palette))
-            .backdrop_color(Color32::from_black_alpha(110))
+            .frame(modal_frame_faded(&palette, alpha, self.settings.ui_roundness))
+            .backdrop_color(Color32::from_black_alpha((110.0 * alpha) as u8))
             .show(ctx, |ui| {
+                ui.set_opacity(alpha);
+                if !self.design_open {
+                    ui.disable();
+                }
                 ui.set_width(width);
                 ui.horizontal(|ui| {
                     ui.label(
@@ -9780,7 +10644,7 @@ impl KodemoApp {
                     Sense::hover(),
                 );
                 let painter = ui.painter().with_clip_rect(preview);
-                painter.rect_filled(preview, 10.0, palette.editor);
+                painter.rect_filled(preview, button_radius(ui), palette.editor);
                 let card_size = Vec2::new(
                     (preview.width() * 0.58).clamp(120.0, 220.0),
                     66.0,
@@ -9913,7 +10777,7 @@ impl KodemoApp {
                 ui.add_space(5.0);
                 Frame::NONE
                     .fill(palette.editor)
-                    .corner_radius(7.0)
+                    .corner_radius(button_radius(ui))
                     .inner_margin(Margin::symmetric(9, 7))
                     .show(ui, |ui| {
                         ui.add(
@@ -9935,7 +10799,7 @@ impl KodemoApp {
                                     .color(palette.accent_fg),
                             )
                             .fill(palette.accent)
-                            .corner_radius(6.0),
+                            .corner_radius(button_radius(ui)),
                         )
                         .clicked()
                     {
@@ -9947,7 +10811,7 @@ impl KodemoApp {
                                 RichText::new(t(lang, "Copy", "Copiar")).size(10.5),
                             )
                             .fill(palette.panel_alt)
-                            .corner_radius(5.0),
+                            .corner_radius(button_radius(ui)),
                         )
                         .clicked()
                     {
@@ -10026,7 +10890,8 @@ impl KodemoApp {
     }
 
     fn show_about(&mut self, ctx: &egui::Context) {
-        if !self.about_open {
+        let alpha = self.popup_alpha(ctx, Id::new("kodemo-about-dialog"), self.about_open);
+        if alpha <= 0.001 {
             return;
         }
         if self.banner.is_none() {
@@ -10034,223 +10899,506 @@ impl KodemoApp {
         }
         let palette = self.palette.clone();
         let lang = self.lang();
+        let logo = self.logo.clone();
+        let banner = self.banner.clone();
         let mut close = false;
         let mut help = false;
-        let modal = Modal::new(Id::new("kodemo-about-dialog"))
-            .frame(modal_frame(&palette))
-            .backdrop_color(Color32::from_black_alpha(110))
+        // About is a near-full-window sheet rather than a narrow column, so
+        // the hero can run the whole width at its native 3:1 ratio.
+        let screen = ctx.screen_rect();
+        // A medium sheet: about 42% of the window width (inside the 1/3–1/2
+        // band) so the 3:1 banner runs edge to edge without dominating the
+        // window, and text lines stay readable.
+        let card_width = (screen.width() * 0.42).clamp(480.0, 760.0);
+        let about_id = Id::new("kodemo-about-dialog");
+        // A bit shorter than the window so the sheet reads as a card rather
+        // than a second window; every tab still scrolls through its content.
+        let page_height = (screen.height() * 0.78).clamp(260.0, 600.0);
+        // The modal Area centres itself from the size it measured on the
+        // previous frame, so a growing scroll body drifts downwards and gets
+        // clipped at the window edge. Anchor at an explicit top-left instead,
+        // computed from the size the sheet is about to have.
+        let sheet_height = page_height + 14.0;
+        let area = Modal::default_area(about_id)
+            .anchor(
+                Align2::LEFT_TOP,
+                Vec2::new(
+                    ((screen.width() - card_width) * 0.5).max(8.0),
+                    ((screen.height() - sheet_height) * 0.5).max(8.0),
+                ),
+            )
+            .default_size(Vec2::new(card_width, page_height));
+        let modal = Modal::new(about_id)
+            .area(area)
+            .frame(
+                Frame::NONE
+                    .fill(theme::alpha(palette.panel, (alpha * 255.0) as u8))
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        theme::alpha(palette.border_strong, (alpha * 255.0) as u8),
+                    ))
+                    .corner_radius(self.settings.ui_roundness)
+                    // No side padding: the banner bleeds to the card edges.
+                    // The body below gets its own 18 px gutter.
+                    .inner_margin(Margin {
+                        left: 0,
+                        right: 0,
+                        top: 0,
+                        bottom: 14,
+                    }),
+            )
+            .backdrop_color(Color32::from_black_alpha((150.0 * alpha) as u8))
             .show(ctx, |ui| {
-                ui.set_width(470.0);
-                if let Some(banner) = self.banner.clone() {
-                    // Centered, spanning the dialog width. The aspect ratio
-                    // comes from the texture so the banner is never stretched.
-                    let size = banner.size_vec2();
-                    let width = ui.available_width();
-                    let height = if size.x > 0.0 {
-                        width * size.y / size.x
-                    } else {
-                        width / 3.0
-                    };
-                    ui.vertical_centered(|ui| {
+                ui.set_opacity(alpha);
+                if !self.about_open {
+                    ui.disable();
+                }
+                ScrollArea::vertical()
+                    .id_salt("kodemo-about-page")
+                    // One page-level scroll keeps the hero at full width
+                    // without clipping the body on short screens.
+                    .max_height(page_height)
+                    // A stable height keeps the centered sheet from drifting
+                    // as the scroll body grows between tabs.
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(card_width);
+                    // ── Hero ────────────────────────────────────────────────
+                    if let Some(banner) = banner.clone() {
+                        let size = banner.size_vec2();
+                        let width = ui.available_width();
+                        let height = if size.x > 0.0 {
+                            width * size.y / size.x
+                        } else {
+                            width / 3.0
+                        };
+                        let radius = self.settings.ui_roundness;
+                        // The artwork already carries the wordmark and mascot, so
+                        // it is drawn as-is: no scrim or overlay to dull it, and
+                        // no force-fit that would stretch the 3:1 ratio.
                         ui.add(
                             egui::Image::from_texture(&banner)
-                                .fit_to_exact_size(Vec2::new(width, height)),
+                                .fit_to_exact_size(Vec2::new(width, height))
+                                .corner_radius(CornerRadius {
+                                    nw: radius,
+                                    ne: radius,
+                                    sw: 0,
+                                    se: 0,
+                                }),
                         );
-                    });
-                    ui.add_space(6.0);
-                }
-                ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "{} {} · {}",
-                            t(lang, "version", "versão"),
-                            env!("CARGO_PKG_VERSION"),
-                            if self.software {
-                                t(lang, "software rendering", "renderização por software")
-                            } else {
-                                t(lang, "hardware accelerated", "acelerada por hardware")
+                    } else {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if let Some(logo) = &logo {
+                                ui.add(egui::Image::new((logo.id(), Vec2::splat(40.0))));
                             }
-                        ))
-                        .size(10.4)
-                        .color(palette.fg_faint),
-                    );
-                    ui.add_space(5.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(((ui.available_width() - 245.0) * 0.5).max(0.0));
-                        ui.label(
-                            RichText::new(t(
-                                lang,
-                                "Free software under the GNU GPL v3.0 only.",
-                                "Software livre sob a GNU GPL v3.0 somente.",
-                            ))
-                            .size(9.8)
-                            .color(palette.success),
-                        );
-                        ui.hyperlink_to(
-                            RichText::new(t(lang, "Read the license", "Ler a licença"))
-                                .size(9.8),
-                            "https://www.gnu.org/licenses/gpl-3.0.html",
-                        );
-                    });
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(t(
-                            lang,
-                            "A native IDE for modest machines. Rust, egui, WebKitGTK and a local Qwen model — no Electron, no telemetry.",
-                            "Uma IDE nativa para máquinas modestas. Rust, egui, WebKitGTK e um modelo Qwen local — sem Electron, sem telemetria.",
-                        ))
-                        .size(10.8)
-                        .color(palette.fg_muted),
-                    );
-                    ui.add_space(7.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(((ui.available_width() - 300.0) * 0.5).max(0.0));
-                        for label in ["Rust", "egui 0.31", "WebKitGTK", "Qwen 0.5B"] {
-                            Frame::NONE
-                                .fill(palette.panel_alt)
-                                .corner_radius(10.0)
-                                .inner_margin(Margin::symmetric(8, 3))
-                                .show(ui, |ui| {
-                                    ui.label(
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new("Kodemo")
+                                        .font(theme::display_font(27.0))
+                                        .color(palette.fg),
+                                );
+                                ui.label(
+                                    RichText::new(t(lang, "A quiet desktop IDE, written in Rust.", "Uma IDE de desktop tranquila, escrita em Rust."))
+                                        .size(10.8)
+                                        .color(palette.fg_muted),
+                                );
+                            });
+                        });
+                    }
+                    Frame::NONE
+                        .inner_margin(Margin {
+                            left: 18,
+                            right: 18,
+                            top: 8,
+                            bottom: 0,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(card_width - 36.0);
+                        // ── version + runtime chips ────────────────────────────
+                        ui.horizontal(|ui| {
+                            for label in [
+                                format!("v{}", env!("CARGO_PKG_VERSION")),
+                                if self.software {
+                                    t(lang, "software rendering", "renderização por software").to_owned()
+                                } else {
+                                    t(lang, "hardware accelerated", "acelerada por hardware").to_owned()
+                                },
+                                "Rust".to_owned(),
+                                "egui 0.31".to_owned(),
+                            ] {
+                                Frame::NONE
+                                    .fill(palette.panel_alt)
+                                    .corner_radius(self.settings.ui_roundness as u8)
+                                    .inner_margin(Margin::symmetric(8, 3))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(label).size(9.4).color(palette.fg_muted),
+                                        );
+                                    });
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if small_icon_button(ui, Icon::Close, &palette, t(lang, "Close", "Fechar")).clicked() {
+                                    close = true;
+                                }
+                            });
+                        });
+                        ui.add_space(8.0);
+                        // ── Tabs ──────────────────────────────────────────────
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for (tab, label) in [
+                                (AboutTab::Overview, t(lang, "Overview", "Visão geral")),
+                                (AboutTab::Story, t(lang, "Story", "História")),
+                                (AboutTab::Qa, t(lang, "Q&A", "Perguntas")),
+                                (AboutTab::License, t(lang, "License", "Licença")),
+                            ] {
+                                let active = self.about_tab == tab;
+                                let response = ui.add(
+                                    egui::Button::new(
                                         RichText::new(label)
-                                            .size(9.5)
-                                            .color(palette.fg_muted),
-                                    );
-                                });
-                        }
-                    });
-                });
-                ui.add_space(8.0);
-                let mut specs = vec![
-                    (
-                        t(lang, "Processor", "Processador").to_owned(),
-                        self.hardware.cpu.clone(),
-                    ),
-                    (
-                        t(lang, "Cores", "Núcleos").to_owned(),
-                        format!(
-                            "{} {}",
-                            self.hardware.cores,
-                            t(lang, "threads", "threads")
-                        ),
-                    ),
-                    (
-                        t(lang, "Memory", "Memória").to_owned(),
-                        self.hardware.memory.clone(),
-                    ),
-                    (
-                        t(lang, "System", "Sistema").to_owned(),
-                        self.hardware.os.clone(),
-                    ),
-                    ("Kernel".to_owned(), self.hardware.kernel.clone()),
-                    (
-                        t(lang, "Architecture", "Arquitetura").to_owned(),
-                        self.hardware.architecture.clone(),
-                    ),
-                    (
-                        t(lang, "Renderer", "Renderizador").to_owned(),
-                        if self.software {
-                            "egui / glow · software (llvmpipe)".to_owned()
-                        } else {
-                            "egui / glow · OpenGL".to_owned()
-                        },
-                    ),
-                    (
-                        t(lang, "Text engine", "Motor de texto").to_owned(),
-                        "epaint · TTF/OTF".to_owned(),
-                    ),
-                ];
-                if !self.hardware.device.is_empty() {
-                    specs.push((
-                        t(lang, "Device", "Dispositivo").to_owned(),
-                        self.hardware.device.clone(),
-                    ));
-                }
-                // Keep the device card optically centered at every modal
-                // width instead of hugging the left edge.
-                let block_width = ui.available_width().min(440.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(((ui.available_width() - block_width) * 0.5).max(0.0));
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(block_width, 0.0),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            Frame::NONE
-                                .fill(palette.panel_alt)
-                                .corner_radius(8.0)
-                                .inner_margin(Margin::symmetric(12, 9))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.label(
-                                        RichText::new(t(lang, "THIS DEVICE", "ESTE DISPOSITIVO"))
-                                            .size(9.4)
+                                            .size(10.8)
                                             .strong()
-                                            .color(palette.fg_faint),
+                                            .color(if active { palette.fg } else { palette.fg_faint }),
+                                    )
+                                    .frame(false)
+                                    .min_size(Vec2::new(0.0, 26.0)),
+                                );
+                                if response.clicked() {
+                                    self.about_tab = tab;
+                                }
+                                if active {
+                                    let line = egui::Rect::from_min_max(
+                                        Pos2::new(response.rect.left() + 4.0, response.rect.bottom() - 1.0),
+                                        Pos2::new(response.rect.right() - 4.0, response.rect.bottom()),
                                     );
-                                    ui.add_space(3.0);
-                                    egui::Grid::new("kodemo-about-hardware")
-                                        .num_columns(2)
-                                        .spacing([14.0, 3.0])
-                                        .show(ui, |ui| {
-                                            for (label, value) in &specs {
+                                    ui.painter().rect_filled(line, 1.0, palette.accent);
+                                }
+                                ui.add_space(10.0);
+                            }
+                        });
+                        ui.add_space(4.0);
+                        // The whole About page scrolls as one document, so the
+                        // full-width hero never squeezes the text into a tiny
+                        // inner viewport on short screens.
+                        ui.vertical(|ui| {
+                                ui.set_width(ui.available_width());
+                                match self.about_tab {
+                                    AboutTab::Overview => {
+                                        ui.label(
+                                            RichText::new(t(
+                                                lang,
+                                                "A native IDE for modest machines. Rust, egui, WebKitGTK and a local Qwen model — no Electron, no telemetry.",
+                                                "Uma IDE nativa para máquinas modestas. Rust, egui, WebKitGTK e um modelo Qwen local — sem Electron, sem telemetria.",
+                                            ))
+                                            .size(11.0)
+                                            .color(palette.fg_muted),
+                                        );
+                                        ui.add_space(6.0);
+                                        for line in [
+                                            t(lang, "Syntax highlighting, bracket matching and snippets.", "Realce de sintaxe, pareamento de colchetes e trechos."),
+                                            t(lang, "Indentation-aware highlighting and docstrings.", "Realce que respeita a indentação e docstrings."),
+                                            t(lang, "HTML, CSS, JavaScript and the live preview bridge.", "HTML, CSS, JavaScript e a ponte de prévia ao vivo."),
+                                            t(lang, "Offline Qwen completion through llama.cpp.", "Sugestões do Qwen offline via llama.cpp."),
+                                        ] {
+                                            ui.horizontal(|ui| {
+                                                ui.label(RichText::new("•").size(10.6).color(palette.accent));
+                                                ui.label(RichText::new(line).size(10.4).color(palette.fg_muted));
+                                            });
+                                        }
+                                        ui.add_space(8.0);
+                                        let mut specs = vec![
+                                            (
+                                                t(lang, "Processor", "Processador").to_owned(),
+                                                self.hardware.cpu.clone(),
+                                            ),
+                                            (
+                                                t(lang, "Cores", "Núcleos").to_owned(),
+                                                format!("{} {}", self.hardware.cores, t(lang, "threads", "threads")),
+                                            ),
+                                            (
+                                                t(lang, "Memory", "Memória").to_owned(),
+                                                self.hardware.memory.clone(),
+                                            ),
+                                            (
+                                                t(lang, "System", "Sistema").to_owned(),
+                                                self.hardware.os.clone(),
+                                            ),
+                                            ("Kernel".to_owned(), self.hardware.kernel.clone()),
+                                            (
+                                                t(lang, "Architecture", "Arquitetura").to_owned(),
+                                                self.hardware.architecture.clone(),
+                                            ),
+                                            (
+                                                t(lang, "Renderer", "Renderizador").to_owned(),
+                                                if self.software {
+                                                    "egui / glow · software (llvmpipe)".to_owned()
+                                                } else {
+                                                    "egui / glow · OpenGL".to_owned()
+                                                },
+                                            ),
+                                            (
+                                                t(lang, "Text engine", "Motor de texto").to_owned(),
+                                                "epaint · TTF/OTF".to_owned(),
+                                            ),
+                                        ];
+                                        if !self.hardware.device.is_empty() {
+                                            specs.push((
+                                                t(lang, "Device", "Dispositivo").to_owned(),
+                                                self.hardware.device.clone(),
+                                            ));
+                                        }
+                                        Frame::NONE
+                                            .fill(palette.panel_alt)
+                                            .corner_radius(self.settings.ui_roundness as u8)
+                                            .inner_margin(Margin::symmetric(12, 9))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
                                                 ui.label(
-                                                    RichText::new(label)
-                                                        .size(10.2)
+                                                    RichText::new(t(lang, "THIS DEVICE", "ESTE DISPOSITIVO"))
+                                                        .size(9.2)
+                                                        .strong()
                                                         .color(palette.fg_faint),
                                                 );
-                                                ui.label(
-                                                    RichText::new(util::trimmed_center(value, 58))
-                                                        .size(10.4)
-                                                        .color(palette.fg_muted),
-                                                )
-                                                .on_hover_text(value);
-                                                ui.end_row();
-                                            }
-                                        });
-                                });
-                        },
-                    );
-                });
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "{}: {}",
-                            t(lang, "Config", "Configuração"),
-                            Settings::path().display()
-                        ))
-                        .size(9.5)
-                        .color(palette.fg_faint),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(t(lang, "Close", "Fechar"))
-                                        .color(palette.accent_fg),
+                                                ui.add_space(3.0);
+                                                egui::Grid::new("kodemo-about-hardware")
+                                                    .num_columns(2)
+                                                    .spacing([14.0, 3.0])
+                                                    .show(ui, |ui| {
+                                                        for (label, value) in &specs {
+                                                            ui.label(
+                                                                RichText::new(label)
+                                                                    .size(10.0)
+                                                                    .color(palette.fg_faint),
+                                                            );
+                                                            ui.label(
+                                                                RichText::new(util::trimmed_center(value, 62))
+                                                                    .size(10.2)
+                                                                    .color(palette.fg_muted),
+                                                            )
+                                                            .on_hover_text(value);
+                                                            ui.end_row();
+                                                        }
+                                                    });
+                                            });
+                                    }
+                                    AboutTab::Story => {
+                                        ui.label(
+                                            RichText::new(t(
+                                                lang,
+                                                "A Brazilian teenager, a Positivo laptop with a Celeron B800 and 1.5 GB of RAM, and a stubborn wish: write code comfortably without the machine giving up.",
+                                                "Um adolescente brasileiro, um notebook Positivo com Celeron B800 e 1,5 GB de RAM, e um desejo teimoso: programar confortavelmente sem a máquina desistir.",
+                                            ))
+                                            .size(11.0)
+                                            .color(palette.fg)
+                                            .strong(),
+                                        );
+                                        ui.add_space(6.0);
+                                        for paragraph in [
+                                            t(
+                                                lang,
+                                                "That laptop ran Linux because it was the only way to keep it usable. Editors built on Electron asked for more memory than the whole machine had, and the ones that fit were either a terminal or a text editor with no project view.",
+                                                "Aquele notebook rodava Linux porque era o único jeito de mantê-lo utilizável. Editores feitos em Electron pediam mais memória do que a máquina inteira tinha, e os que cabiam eram um terminal ou um editor de texto sem visão de projeto.",
+                                            ),
+                                            t(
+                                                lang,
+                                                "Kodemo is that wish, built in Rust with egui. It opens fast, draws its UI on the GPU and keeps every model, cache and setting inside your home folder.",
+                                                "O Kodemo é esse desejo, feito em Rust com egui. Abre rápido, desenha a interface na GPU e mantém cada modelo, cache e configuração dentro da sua pasta pessoal.",
+                                            ),
+                                            t(
+                                                lang,
+                                                "It is deliberately small: no telemetry, no cloud account, no bundled browser engine except the WebKitGTK that is already installed. Hard problems on slow hardware are still worth solving, and free software is how a teenager in Brazil can read, change and share the tools they depend on.",
+                                                "Ele é deliberadamente pequeno: sem telemetria, sem conta na nuvem, sem motor de navegador extra além do WebKitGTK já instalado. Problemas difíceis em hardware lento ainda valem a pena, e o software livre é como um adolescente no Brasil pode ler, mudar e compartilhar as ferramentas das quais depende.",
+                                            ),
+                                        ] {
+                                            ui.label(
+                                                RichText::new(paragraph)
+                                                    .size(10.4)
+                                                    .color(palette.fg_muted),
+                                            );
+                                            ui.add_space(6.0);
+                                        }
+                                        ui.add_space(2.0);
+                                        ui.label(
+                                            RichText::new(t(
+                                                lang,
+                                                "Built with help from DeepSeek V4.1 Flash on Freebuff.",
+                                                "Desenvolvido com ajuda do DeepSeek V4.1 Flash no Freebuff.",
+                                            ))
+                                            .size(9.8)
+                                            .color(palette.fg_faint),
+                                        );
+                                    }
+                                    AboutTab::Qa => {
+                                        for (question, answer) in [
+                                            (
+                                                t(lang, "Is Kodemo for big teams?", "O Kodemo é para equipes grandes?"),
+                                                t(
+                                                    lang,
+                                                    "No. It is a hobby-sized IDE for students, hobbyists and small projects. It has no telemetry, no cloud and no enterprise tooling.",
+                                                    "Não. É uma IDE de tamanho de hobby, para estudantes, entusiastas e projetos pequenos. Não tem telemetria, nuvem nem ferramentas corporativas.",
+                                                ),
+                                            ),
+                                            (
+                                                t(lang, "What is the GNU GPL v3?", "O que é a GNU GPL v3?"),
+                                                t(
+                                                    lang,
+                                                    "The GNU General Public License is a free-software license. It guarantees everyone the freedom to run, study, share and modify the program. If you distribute a modified Kodemo, you must keep it under the same license and publish the source.",
+                                                    "A Licença Pública Geral GNU é uma licença de software livre. Garante a todos a liberdade de executar, estudar, compartilhar e modificar o programa. Se você distribuir um Kodemo modificado, deve mantê-lo sob a mesma licença e publicar o código-fonte.",
+                                                ),
+                                            ),
+                                            (
+                                                t(lang, "Which language should I pick?", "Qual idioma devo escolher?"),
+                                                t(
+                                                    lang,
+                                                    "Use English, Português or Español; the editor, menus and dialogs follow the setting immediately.",
+                                                    "Use English, Português ou Español; o editor, os menus e os diálogos seguem a configuração imediatamente.",
+                                                ),
+                                            ),
+                                            (
+                                                t(lang, "Does the AI leave my machine?", "A IA sai da minha máquina?"),
+                                                t(
+                                                    lang,
+                                                    "No. Ghost text and chat talk to a local llama.cpp server on 127.0.0.1. Models are downloaded once, then everything works offline.",
+                                                    "Não. As sugestões e o chat falam com um servidor llama.cpp local em 127.0.0.1. Os modelos são baixados uma vez; depois tudo funciona offline.",
+                                                ),
+                                            ),
+                                        ] {
+                                            ui.label(
+                                                RichText::new(question)
+                                                    .size(10.8)
+                                                    .strong()
+                                                    .color(palette.accent),
+                                            );
+                                            ui.label(
+                                                RichText::new(answer)
+                                                    .size(10.4)
+                                                    .color(palette.fg_muted),
+                                            );
+                                            ui.add_space(7.0);
+                                        }
+                                    }
+                                    AboutTab::License => {
+                                        ui.label(
+                                            RichText::new(t(
+                                                lang,
+                                                "Free software under the GNU GPL v3.0 only.",
+                                                "Software livre sob a GNU GPL v3.0 apenas.",
+                                            ))
+                                            .size(11.0)
+                                            .strong()
+                                            .color(palette.success),
+                                        );
+                                        ui.add_space(5.0);
+                                        for paragraph in [
+                                            t(
+                                                lang,
+                                                "The GNU GPL v3 is a copyleft license: everyone may use, study, share and improve Kodemo. If you redistribute it, modified or not, you must provide the source under the same license.",
+                                                "A GNU GPL v3 é uma licença copyleft: todos podem usar, estudar, compartilhar e melhorar o Kodemo. Se você redistribuí-lo, modificado ou não, deve fornecer o código-fonte sob a mesma licença.",
+                                            ),
+                                            t(
+                                                lang,
+                                                "There is no warranty. Kodemo is a tool made by people who wanted a lighter editor, not a product with a support contract.",
+                                                "Não há garantia. O Kodemo é uma ferramenta feita por pessoas que queriam um editor mais leve, não um produto com contrato de suporte.",
+                                            ),
+                                        ] {
+                                            ui.label(
+                                                RichText::new(paragraph)
+                                                    .size(10.4)
+                                                    .color(palette.fg_muted),
+                                            );
+                                            ui.add_space(6.0);
+                                        }
+                                        ui.hyperlink_to(
+                                            RichText::new(t(
+                                                lang,
+                                                "Read the full license on gnu.org",
+                                                "Ler a licença completa em gnu.org",
+                                            ))
+                                            .size(10.2),
+                                            "https://www.gnu.org/licenses/gpl-3.0.html",
+                                        );
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{}: {}",
+                                                t(lang, "Settings file", "Arquivo de configuração"),
+                                                Settings::path().display()
+                                            ))
+                                            .size(9.4)
+                                            .color(palette.fg_faint),
+                                        );
+                                    }
+                                }
+                            });
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        // ── Creator note ──────────────────────────────────────
+                        let made_in = t(lang, "Made in Brazil", "Feito no Brasil");
+                        let with_love = t(lang, ", with", ", com");
+                        let note_font = FontId::proportional(10.2);
+                        let text_width = |ui: &Ui, text: &str| {
+                            ui.painter()
+                                .layout_no_wrap(text.to_owned(), note_font.clone(), palette.fg_muted)
+                                .size()
+                                .x
+                        };
+                        let flag_size = Vec2::new(15.0, 10.5);
+                        let heart_size = Vec2::splat(11.0);
+                        let note_width = text_width(ui, made_in)
+                            + 3.0
+                            + flag_size.x
+                            + 2.0
+                            + text_width(ui, with_love)
+                            + 3.0
+                            + heart_size.x;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.add_space(((ui.available_width() - note_width) * 0.5).max(0.0));
+                            ui.label(RichText::new(made_in).font(note_font.clone()).color(palette.fg_muted));
+                            ui.add_space(3.0);
+                            let (flag_rect, _) = ui.allocate_exact_size(flag_size, Sense::hover());
+                            paint_brazil_flag(ui.painter(), flag_rect);
+                            ui.add_space(2.0);
+                            ui.label(RichText::new(with_love).font(note_font.clone()).color(palette.fg_muted));
+                            ui.add_space(3.0);
+                            let (heart_rect, _) = ui.allocate_exact_size(heart_size, Sense::hover());
+                            paint_heart(ui.painter(), heart_rect.shrink(1.0), palette.error);
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(t(lang, "Keyboard shortcuts", "Atalhos de teclado"))
+                                            .size(10.4),
+                                    )
+                                                                        .fill(palette.panel_alt)
+                                        .corner_radius(button_radius(ui)),
                                 )
-                                .fill(palette.accent)
-                                .corner_radius(4.0),
-                            )
-                            .clicked()
-                        {
-                            close = true;
-                        }
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(t(lang, "Keyboard shortcuts", "Atalhos de teclado"))
-                                        .size(10.5),
-                                )
-                                .fill(palette.panel_alt)
-                                .corner_radius(4.0),
-                            )
-                            .clicked()
-                        {
-                            help = true;
-                        }
+                                .clicked()
+                            {
+                                help = true;
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(t(lang, "Close", "Fechar"))
+                                                .color(palette.accent_fg),
+                                        )
+                                        .fill(palette.accent)
+                                        .corner_radius(button_radius(ui)),
+                                    )
+                                    .clicked()
+                                {
+                                    close = true;
+                                }
+                            });
+                        });
+                        });
                     });
-                });
             });
         if modal.backdrop_response.clicked() || ctx.input(|i| i.key_pressed(Key::Escape)) {
             close = true;
@@ -10265,7 +11413,8 @@ impl KodemoApp {
     }
 
     fn show_help(&mut self, ctx: &egui::Context) {
-        if !self.help_open {
+        let alpha = self.popup_alpha(ctx, Id::new("kodemo-help-dialog"), self.help_open);
+        if alpha <= 0.001 {
             return;
         }
         let palette = self.palette.clone();
@@ -10307,9 +11456,13 @@ impl KodemoApp {
             ),
         ];
         let modal = Modal::new(Id::new("kodemo-help-dialog"))
-            .frame(modal_frame(&palette))
-            .backdrop_color(Color32::from_black_alpha(110))
+            .frame(modal_frame_faded(&palette, alpha, self.settings.ui_roundness))
+            .backdrop_color(Color32::from_black_alpha((110.0 * alpha) as u8))
             .show(ctx, |ui| {
+                ui.set_opacity(alpha);
+                if !self.help_open {
+                    ui.disable();
+                }
                 ui.set_width(560.0);
                 ui.horizontal(|ui| {
                     ui.label(
@@ -10370,7 +11523,7 @@ impl KodemoApp {
                                         .color(palette.accent_fg),
                                 )
                                 .fill(palette.accent)
-                                .corner_radius(4.0),
+                                .corner_radius(button_radius(ui)),
                             )
                             .clicked()
                         {
@@ -10390,7 +11543,12 @@ impl KodemoApp {
 
 impl KodemoApp {
     fn show_update_popup(&mut self, ctx: &egui::Context) {
-        if self.update_dismissed {
+        let alpha = self.popup_alpha(
+            ctx,
+            Id::new("kodemo-maintenance-popup"),
+            !self.update_dismissed,
+        );
+        if alpha <= 0.001 {
             return;
         }
         let missing = if self.settings.ai_enabled {
@@ -10437,9 +11595,13 @@ impl KodemoApp {
         let mut close = false;
         let mut action = false;
         Modal::new(Id::new("kodemo-maintenance-popup"))
-            .frame(modal_frame(&palette))
-            .backdrop_color(Color32::from_black_alpha(120))
+            .frame(modal_frame_faded(&palette, alpha, self.settings.ui_roundness))
+            .backdrop_color(Color32::from_black_alpha((120.0 * alpha) as u8))
             .show(ctx, |ui| {
+                ui.set_opacity(alpha);
+                if self.update_dismissed {
+                    ui.disable();
+                }
                 ui.set_width(440.0);
                 ui.vertical_centered(|ui| {
                     if let Some(texture) = &self.detective {
@@ -10498,7 +11660,7 @@ impl KodemoApp {
                                     .color(palette.accent_fg),
                                 )
                                 .fill(palette.accent)
-                                .corner_radius(5.0),
+                                .corner_radius(button_radius(ui)),
                             )
                             .clicked()
                         {
@@ -10511,7 +11673,7 @@ impl KodemoApp {
                                         .size(10.5),
                                 )
                                 .fill(palette.panel_alt)
-                                .corner_radius(5.0),
+                                .corner_radius(button_radius(ui)),
                             )
                             .clicked()
                         {
@@ -10564,6 +11726,31 @@ fn check_for_update() -> Receiver<String> {
         })
         .ok();
     rx
+}
+
+/// Red lines for a whole-file review: every line the model wants to replace
+/// or delete, as character spans in the current document.
+fn review_underlines(text: &str, edits: &[FileEdit]) -> Vec<DiagnosticSpan> {
+    let line_starts: Vec<usize> = std::iter::once(0)
+        .chain(text.chars().enumerate().filter_map(|(index, ch)| {
+            (ch == '\n').then_some(index + 1)
+        }))
+        .collect();
+    let total = text.chars().count();
+    let mut spans: Vec<DiagnosticSpan> = edits
+        .iter()
+        .filter_map(|edit| {
+            let start = *line_starts.get(edit.line)?;
+            let end = line_starts.get(edit.line + 1).copied().unwrap_or(total);
+            (end > start).then_some(DiagnosticSpan {
+                start,
+                end: end - 1,
+            })
+        })
+        .collect();
+    spans.sort_by_key(|span| span.start);
+    spans.dedup_by_key(|span| span.start);
+    spans
 }
 
 fn line_issues(text: &str, review: &[String]) -> Vec<DiagnosticSpan> {
@@ -10656,7 +11843,7 @@ fn chat_bubble(
                             theme::alpha(palette.accent, 100)
                         },
                     ))
-                    .corner_radius(10.0)
+                    .corner_radius(button_radius(ui))
                     .inner_margin(Margin::symmetric(9, 7))
                     .show(ui, |ui| {
                         ui.set_width(inner);
@@ -10689,11 +11876,15 @@ fn sidebar_pad(ui: &Ui) -> f32 {
     (ui.available_width() * 0.05).clamp(10.0, 18.0)
 }
 
-fn modal_frame(palette: &ThemePalette) -> Frame {
+/// Modal frame with its fill and border scaled by a fade value. `Ui::set_opacity`
+/// only affects shapes painted after it, so the modal's own background has to be
+/// faded here or the panel would stay opaque until it vanished in one frame.
+fn modal_frame_faded(palette: &ThemePalette, alpha: f32, radius: u8) -> Frame {
+    let a = (alpha.clamp(0.0, 1.0) * 255.0) as u8;
     Frame::NONE
-        .fill(palette.panel)
-        .stroke(Stroke::new(1.0_f32, palette.border_strong))
-        .corner_radius(10.0)
+        .fill(theme::alpha(palette.panel, a))
+        .stroke(Stroke::new(1.0_f32, theme::alpha(palette.border_strong, a)))
+        .corner_radius(radius)
         .inner_margin(Margin::symmetric(18, 15))
 }
 
@@ -10897,6 +12088,7 @@ fn command_palette(lang: Lang) -> Vec<(String, Command, &'static str)> {
         (t(lang, "Toggle Word Wrap", "Alternar quebra de linha").to_owned(), Command::ToggleWordWrap, ""),
         (t(lang, "Toggle Minimap", "Alternar minimapa").to_owned(), Command::ToggleMinimap, ""),
         (t(lang, "Toggle Ghost Suggestions", "Alternar sugestões fantasma").to_owned(), Command::ToggleGhost, ""),
+        (t(lang, "Review the whole file", "Revisar o arquivo inteiro").to_owned(), Command::FileGhost, "Ctrl+Shift+G"),
         (t(lang, "Run Project", "Executar projeto").to_owned(), Command::RunProject, "Ctrl+F5"),
         (t(lang, "Compile Project", "Compilar projeto").to_owned(), Command::CompileProject, "Ctrl+Shift+B"),
         (t(lang, "Close All Files and Project", "Fechar todos os arquivos e projeto").to_owned(), Command::CloseAll, ""),
@@ -10928,10 +12120,11 @@ fn welcome_action(ui: &mut Ui, icon: Icon, label: &str, palette: &ThemePalette) 
     } else {
         palette.panel
     };
-    ui.painter().rect_filled(rect, 8.0, fill);
+    let radius = button_radius(ui);
+    ui.painter().rect_filled(rect, radius, fill);
     ui.painter().rect_stroke(
         rect,
-        8.0,
+        radius,
         Stroke::new(1.0_f32, palette.border),
         StrokeKind::Inside,
     );
@@ -11097,9 +12290,10 @@ fn activity_button(
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(46.0, 42.0), Sense::click());
     let pill = rect.shrink2(Vec2::new(4.0, 3.0));
+    let radius = button_radius(ui);
     if active {
         ui.painter()
-            .rect_filled(pill, 8.0, theme::alpha(palette.accent, 26));
+            .rect_filled(pill, radius, theme::alpha(palette.accent, 26));
         ui.painter().rect_filled(
             egui::Rect::from_center_size(
                 Pos2::new(rect.left() + 3.0, rect.center().y),
@@ -11109,7 +12303,7 @@ fn activity_button(
             palette.accent,
         );
     } else if response.hovered() {
-        ui.painter().rect_filled(pill, 8.0, palette.hover);
+        ui.painter().rect_filled(pill, radius, palette.hover);
     }
     icons::draw(
         ui.painter(),
@@ -11146,7 +12340,7 @@ fn inline_icon_button(
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     if response.hovered() {
         ui.painter()
-            .rect_filled(rect, 3.0, theme::alpha(color, 38));
+            .rect_filled(rect, button_radius(ui), theme::alpha(color, 38));
     }
     icons::draw(
         ui.painter(),
@@ -11158,6 +12352,14 @@ fn inline_icon_button(
     response.on_hover_text(tooltip)
 }
 
+/// Corner radius used by every button, including the hand-painted start page
+/// cards, activity-bar toggles and window controls. It comes from the widget
+/// radius that `theme::apply_style` derives from the Corner roundness setting,
+/// so changing that slider reaches buttons that do not use `egui::Button`.
+fn button_radius(ui: &Ui) -> CornerRadius {
+    ui.style().visuals.widgets.inactive.corner_radius
+}
+
 fn icon_button(
     ui: &mut Ui,
     icon: Icon,
@@ -11167,7 +12369,7 @@ fn icon_button(
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     if response.hovered() {
-        ui.painter().rect_filled(rect, 4.0, palette.hover);
+        ui.painter().rect_filled(rect, button_radius(ui), palette.hover);
     }
     icons::draw(
         ui.painter(),
@@ -11187,7 +12389,7 @@ fn small_icon_button(
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
     if response.hovered() {
-        ui.painter().rect_filled(rect, 4.0, palette.hover);
+        ui.painter().rect_filled(rect, button_radius(ui), palette.hover);
     }
     icons::draw(
         ui.painter(),
@@ -11197,6 +12399,43 @@ fn small_icon_button(
         1.15,
     );
     response.on_hover_text(tooltip)
+}
+
+/// A tiny Brazilian flag for the About creator note: green field, yellow
+/// lozenge and the blue globe, drawn with primitives so it needs no asset.
+fn paint_brazil_flag(painter: &egui::Painter, rect: egui::Rect) {
+    let rounding = 1.5;
+    painter.rect_filled(rect, rounding, Color32::from_rgb(0x00, 0x9B, 0x3B));
+    let center = rect.center();
+    let half = Vec2::new(rect.width() * 0.42, rect.height() * 0.36);
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(center.x, center.y - half.y),
+            Pos2::new(center.x + half.x, center.y),
+            Pos2::new(center.x, center.y + half.y),
+            Pos2::new(center.x - half.x, center.y),
+        ],
+        Color32::from_rgb(0xFF, 0xDF, 0x00),
+        Stroke::NONE,
+    ));
+    painter.circle_filled(center, rect.height() * 0.19, Color32::from_rgb(0x00, 0x27, 0x76));
+}
+
+/// A small filled heart: two lobes plus a point, no font needed.
+fn paint_heart(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
+    let lobe = rect.width() * 0.27;
+    let top = rect.top() + lobe;
+    painter.circle_filled(Pos2::new(rect.left() + lobe, top), lobe, color);
+    painter.circle_filled(Pos2::new(rect.right() - lobe, top), lobe, color);
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(rect.left() + rect.width() * 0.06, top + lobe * 0.25),
+            Pos2::new(rect.right() - rect.width() * 0.06, top + lobe * 0.25),
+            Pos2::new(rect.center().x, rect.bottom()),
+        ],
+        color,
+        Stroke::NONE,
+    ));
 }
 
 fn result_row(
@@ -11213,9 +12452,9 @@ fn result_row(
     );
     if selected {
         ui.painter()
-            .rect_filled(rect, 2.0, theme::alpha(palette.accent, 38));
+            .rect_filled(rect, button_radius(ui), theme::alpha(palette.accent, 38));
     } else if response.hovered() {
-        ui.painter().rect_filled(rect, 0.0, palette.hover);
+        ui.painter().rect_filled(rect, button_radius(ui), palette.hover);
     }
     ui.painter().text(
         Pos2::new(rect.left() + 10.0 + indent, rect.center().y),
@@ -11307,7 +12546,7 @@ fn title_run_button(
     } else {
         theme::alpha(palette.accent, 220)
     };
-    ui.painter().rect_filled(rect, 7.0, fill);
+    ui.painter().rect_filled(rect, button_radius(ui), fill);
     icons::draw(
         ui.painter(),
         egui::Rect::from_center_size(
@@ -11356,7 +12595,8 @@ fn window_control_button(
         Color32::TRANSPARENT
     };
     if fill != Color32::TRANSPARENT {
-        ui.painter().rect_filled(rect.shrink2(Vec2::new(1.0, 2.0)), 6.0, fill);
+        ui.painter()
+            .rect_filled(rect.shrink2(Vec2::new(1.0, 2.0)), button_radius(ui), fill);
     }
     let color = if close && response.hovered() {
         Color32::WHITE
@@ -11412,10 +12652,11 @@ fn title_icon_button(
     tooltip: &str,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(28.0, 26.0), Sense::click());
+    let radius = button_radius(ui);
     if active {
-        ui.painter().rect_filled(rect, 6.0, theme::alpha(palette.accent, 34));
+        ui.painter().rect_filled(rect, radius, theme::alpha(palette.accent, 34));
     } else if response.hovered() {
-        ui.painter().rect_filled(rect, 6.0, palette.hover);
+        ui.painter().rect_filled(rect, radius, palette.hover);
     }
     icons::draw(
         ui.painter(),
@@ -11431,11 +12672,12 @@ fn title_icon_button(
 /// guaranteed to exist regardless of the icon font version.
 fn energy_saver_button(ui: &mut Ui, active: bool, palette: &ThemePalette, tooltip: &str) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(28.0, 26.0), Sense::click());
+    let radius = button_radius(ui);
     if active {
         ui.painter()
-            .rect_filled(rect, 6.0, theme::alpha(palette.accent, 46));
+            .rect_filled(rect, radius, theme::alpha(palette.accent, 46));
     } else if response.hovered() {
-        ui.painter().rect_filled(rect, 6.0, palette.hover);
+        ui.painter().rect_filled(rect, radius, palette.hover);
     }
     let color = if active { palette.accent } else { palette.fg_muted };
     let body = egui::Rect::from_center_size(rect.center() - Vec2::new(2.0, 0.0), Vec2::new(15.0, 9.0));
@@ -11462,18 +12704,29 @@ fn energy_saver_button(ui: &mut Ui, active: bool, palette: &ThemePalette, toolti
 /// displays and costs 256 KiB of texture memory instead of 4 MiB.
 fn load_logo(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     let image = image::load_from_memory(include_bytes!("../assets/kodemo-icon.png")).ok()?;
-    let image = image.resize(256, 256, image::imageops::FilterType::Triangle);
+    // Lanczos keeps the small mark crisp instead of smearing its edges the
+    // way a cheap bilinear downscale does.
+    let image = image.resize(256, 256, image::imageops::FilterType::Lanczos3);
     let rgba = image.to_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
     let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-    Some(ctx.load_texture("kodemo-icon", color, egui::TextureOptions::LINEAR))
+    Some(ctx.load_texture(
+        "kodemo-icon",
+        color,
+        egui::TextureOptions {
+            mipmap_mode: Some(egui::TextureFilter::Linear),
+            ..Default::default()
+        },
+    ))
 }
 
 fn load_banner(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     let image = image::load_from_memory(include_bytes!("../assets/banner.png")).ok()?;
-    // Some modest GPUs (including the Intel HD this app targets) cap textures
-    // at 2048 px, and the source banner is 2400 px wide.
-    let max_side = 560.0;
+    // Keep the banner at its native 2400 px. The About hero is drawn up to
+    // ~1120 pt wide (and twice that on HiDPI), so any downscale baked in here
+    // would show as softness. 4096 is the texture-size floor on the modest
+    // Intel parts this app targets, well above the source resolution.
+    let max_side = 4096.0;
     let width = image.width() as f32;
     let height = image.height() as f32;
     let scale = (max_side / width).min(max_side / height).min(1.0);
@@ -11481,7 +12734,7 @@ fn load_banner(ctx: &egui::Context) -> Option<egui::TextureHandle> {
         image.resize(
             (width * scale).round() as u32,
             (height * scale).round() as u32,
-            image::imageops::FilterType::Triangle,
+            image::imageops::FilterType::Lanczos3,
         )
     } else {
         image
@@ -11489,7 +12742,18 @@ fn load_banner(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     let rgba = image.to_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
     let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-    Some(ctx.load_texture("kodemo-banner", color, egui::TextureOptions::LINEAR))
+    Some(ctx.load_texture(
+        "kodemo-banner",
+        color,
+        egui::TextureOptions {
+            // Trilinear downsampling keeps the line art clean at every card
+            // width and DPI instead of shimmering when the window resizes.
+            magnification: egui::TextureFilter::Linear,
+            minification: egui::TextureFilter::Linear,
+            mipmap_mode: Some(egui::TextureFilter::Linear),
+            ..Default::default()
+        },
+    ))
 }
 
 /// Closing brackets, quotes and HTML tags typed by the user.

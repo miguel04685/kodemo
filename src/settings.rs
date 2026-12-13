@@ -9,6 +9,8 @@ pub enum Lang {
     En,
     #[serde(rename = "Pt", alias = "pt", alias = "pt-BR", alias = "PtBr")]
     Pt,
+    #[serde(rename = "Es", alias = "es", alias = "es-ES", alias = "Español")]
+    Es,
 }
 
 impl Default for Lang {
@@ -19,6 +21,8 @@ impl Default for Lang {
             .to_ascii_lowercase();
         if locale.starts_with("pt") {
             Self::Pt
+        } else if locale.starts_with("es") {
+            Self::Es
         } else {
             Self::En
         }
@@ -30,10 +34,15 @@ impl Lang {
         matches!(self, Self::Pt)
     }
 
+    pub fn is_es(self) -> bool {
+        matches!(self, Self::Es)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::En => "English",
             Self::Pt => "Português (Brasil)",
+            Self::Es => "Español",
         }
     }
 }
@@ -141,6 +150,10 @@ pub struct Settings {
     /// Draw Kodemo's own title bar and window controls instead of the native
     /// decorations. Disabling it immediately restores the system frame.
     pub custom_titlebar: bool,
+    /// Corner radius used by panels, buttons, popups and dialogs.
+    pub ui_roundness: u8,
+    /// Strength of the drop shadows behind windows and popups, as a percentage.
+    pub ui_shadow: u8,
 }
 
 impl Default for Settings {
@@ -203,6 +216,8 @@ impl Default for Settings {
             custom_theme: None,
             custom_font_path: None,
             custom_titlebar: false,
+            ui_roundness: 8,
+            ui_shadow: 100,
         }
     }
 }
@@ -283,6 +298,8 @@ impl Settings {
         self.sidebar_width = self.sidebar_width.clamp(190.0, 520.0);
         self.ai_sidebar_width = self.ai_sidebar_width.clamp(240.0, 520.0);
         self.terminal_height = self.terminal_height.clamp(100.0, 620.0);
+        self.ui_roundness = self.ui_roundness.clamp(0, 16);
+        self.ui_shadow = self.ui_shadow.min(200);
         self.preview_port = self.preview_port.clamp(1024, 65500);
         self.php_port = self.php_port.clamp(1024, 65500);
         if self.php_port == self.preview_port {

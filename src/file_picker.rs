@@ -137,7 +137,7 @@ impl FilePicker {
         let frame = Frame::NONE
             .fill(palette.panel)
             .stroke(Stroke::new(1.0_f32, palette.border_strong))
-            .corner_radius(10.0)
+            .corner_radius(ctx.style().visuals.window_corner_radius)
             .inner_margin(Margin::symmetric(14, 12));
         let modal = Modal::new(Id::new("kodemo-file-picker"))
             .frame(frame)
@@ -178,7 +178,7 @@ impl FilePicker {
                         .add(
                             egui::Button::new(RichText::new("↑").color(palette.fg))
                                 .fill(palette.panel_alt)
-                                .corner_radius(4.0),
+                                .corner_radius(ui.style().visuals.widgets.inactive.corner_radius),
                         )
                         .on_hover_text(t(lang, "Up one folder", "Subir uma pasta"));
                     if up.clicked() {
@@ -275,7 +275,7 @@ impl FilePicker {
                                     RichText::new(self.mode.confirm(lang)).color(palette.accent_fg),
                                 )
                                 .fill(palette.accent)
-                                .corner_radius(4.0),
+                                .corner_radius(ui.style().visuals.widgets.inactive.corner_radius),
                             )
                             .clicked()
                         {
@@ -287,7 +287,7 @@ impl FilePicker {
                                     RichText::new(t(lang, "Cancel", "Cancelar")).color(palette.fg),
                                 )
                                 .fill(palette.panel_alt)
-                                .corner_radius(4.0),
+                                .corner_radius(ui.style().visuals.widgets.inactive.corner_radius),
                             )
                             .clicked()
                         {
