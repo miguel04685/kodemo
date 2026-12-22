@@ -3,9 +3,9 @@ Version: @VERSION@
 Section: editors
 Priority: optional
 Architecture: @ARCH@
-Maintainer: Kodemo contributors <noreply@kodemo.dev>
+Maintainer: Miguel Peçanha <pecanhamiguel@gmail.com>
 Installed-Size: @SIZE@
-Depends: libc6 (>= 2.31), libgcc-s1, libstdc++6, libgl1, libx11-6, libxkbcommon0, libfontconfig1, libgomp1, zlib1g, libzstd1, libssl3t64 | libssl3, libwebkit2gtk-4.1-0, curl,
+Depends: libc6 (>= 2.31), libgcc-s1, libstdc++6, libgl1, libx11-6, libwayland-client0, libxkbcommon0, libfontconfig1, libgomp1, zlib1g, libzstd1, libssl3t64 | libssl3, libwebkit2gtk-4.1-0, curl,
  ffmpeg, mpv, pipewire-bin | pulseaudio-utils, yad | zenity
 Recommends: libgl1-mesa-dri
 Suggests: git

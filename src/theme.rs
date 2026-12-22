@@ -20,7 +20,9 @@ pub const THEME_NAMES: &[&str] = &[
     "Dracula",
     "Tokyo Night",
     "Kodemo Ocean",
+    "Wallpaper",
     "AMOLED Black",
+    "High Contrast",
     "GTK Native",
     "Qt Native",
     "Custom",
@@ -90,13 +92,287 @@ impl Default for ThemePalette {
     }
 }
 
+impl ThemePalette {
+    /// Scale the alpha of the background fills so the wallpaper shows through.
+    /// Text, borders and buttons keep full opacity so the UI stays readable.
+    /// `ui` and `editor` are percentages (100 = unchanged).
+    pub fn with_background_alpha(mut self, ui: u8, editor: u8) -> Self {
+        let scale = |color: Color32, pct: u8| -> Color32 {
+            if pct >= 100 {
+                return color;
+            }
+            let a = ((color.a() as u16 * pct as u16) / 100).max(1) as u8;
+            alpha(color, a)
+        };
+        for field in [
+            &mut self.bg,
+            &mut self.panel,
+            &mut self.titlebar,
+            &mut self.statusbar,
+            &mut self.activity,
+            &mut self.tab_active,
+            &mut self.tab_inactive,
+        ] {
+            *field = scale(*field, ui);
+        }
+        self.editor = scale(self.editor, editor);
+        self
+    }
+}
+
 pub fn resolve(settings: &Settings) -> ThemePalette {
+    if settings.accessibility {
+        return high_contrast();
+    }
+    if settings.theme == "Wallpaper" {
+        if let Some(path) = settings.editor_wallpaper.as_deref().map(std::path::Path::new) {
+            if let Some(palette) = wallpaper_palette(path) {
+                return palette;
+            }
+        }
+        return kodemo_dark();
+    }
     if settings.theme == "Custom" {
         if let Some(custom) = &settings.custom_theme {
             return custom.clone();
         }
     }
     builtin(&settings.theme).unwrap_or_else(kodemo_dark)
+}
+
+/// Palette derived from the editor wallpaper, cached by path and modification
+/// time. `resolve` runs every frame (window clear color, panels), so the image
+/// is decoded once and only decoded again when the wallpaper file changes.
+pub fn wallpaper_palette(path: &std::path::Path) -> Option<ThemePalette> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<Option<(String, u64, ThemePalette)>>> = OnceLock::new();
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let stamp = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let key = path.to_string_lossy().to_string();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((cached_key, cached_stamp, palette)) = guard.as_ref() {
+            if cached_key == &key && *cached_stamp == stamp {
+                return Some(palette.clone());
+            }
+        }
+    }
+    let palette = palette_from_image(path)?;
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((key, stamp, palette.clone()));
+    }
+    Some(palette)
+}
+
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix_channel = |x: u8, y: u8| -> u8 {
+        (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgb(
+        mix_channel(a.r(), b.r()),
+        mix_channel(a.g(), b.g()),
+        mix_channel(a.b(), b.b()),
+    )
+}
+
+fn luma(color: Color32) -> f32 {
+    0.2126 * color.r() as f32 + 0.7152 * color.g() as f32 + 0.0722 * color.b() as f32
+}
+
+/// Move a color toward black or white until its brightness reaches `target`.
+fn toward_luma(color: Color32, target: f32) -> Color32 {
+    let current = luma(color);
+    if (current - target).abs() < 1.0 {
+        return color;
+    }
+    let to = if current > target {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    };
+    let span = luma(to) - current;
+    if span.abs() < 0.001 {
+        return color;
+    }
+    mix(color, to, (target - current) / span)
+}
+
+fn saturation(color: Color32) -> f32 {
+    let r = color.r();
+    let g = color.g();
+    let b = color.b();
+    let max = r.max(g).max(b) as f32;
+    let min = r.min(g).min(b) as f32;
+    if max <= 0.0 {
+        0.0
+    } else {
+        (max - min) / max
+    }
+}
+
+fn color_distance(a: &Color32, b: &Color32) -> f32 {
+    let dr = a.r() as f32 - b.r() as f32;
+    let dg = a.g() as f32 - b.g() as f32;
+    let db = a.b() as f32 - b.b() as f32;
+    (dr * dr + dg * dg + db * db).sqrt()
+}
+
+fn palette_from_image(path: &std::path::Path) -> Option<ThemePalette> {
+    let image = image::open(path).ok()?;
+    // A 64 px copy is enough to count the dominant colors and costs almost
+    // nothing compared with the full wallpaper decode.
+    let small = image.thumbnail(64, 64).to_rgba8();
+    let mut total_luma = 0.0f64;
+    let mut total_pixels = 0u32;
+    // One bucket per 4-bit RGB cell, with sums so each bucket keeps its true
+    // average instead of the quantized corner.
+    let mut buckets = vec![(0u32, 0.0f64, 0.0f64, 0.0f64); 4096];
+    for pixel in small.pixels() {
+        if pixel.0[3] < 128 {
+            continue;
+        }
+        let (r, g, b) = (pixel.0[0] as f64, pixel.0[1] as f64, pixel.0[2] as f64);
+        total_luma += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        total_pixels += 1;
+        let index = (((pixel.0[0] >> 4) as usize) << 8)
+            | (((pixel.0[1] >> 4) as usize) << 4)
+            | (pixel.0[2] >> 4) as usize;
+        let bucket = &mut buckets[index];
+        bucket.0 += 1;
+        bucket.1 += r;
+        bucket.2 += g;
+        bucket.3 += b;
+    }
+    if total_pixels == 0 {
+        return None;
+    }
+    let dark = (total_luma / total_pixels as f64) < 128.0;
+    buckets.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut dominant: Vec<Color32> = Vec::new();
+    for (count, r, g, b) in buckets.into_iter().take(64) {
+        if count == 0 {
+            break;
+        }
+        let color = Color32::from_rgb(
+            (r / count as f64).round() as u8,
+            (g / count as f64).round() as u8,
+            (b / count as f64).round() as u8,
+        );
+        if dominant.iter().all(|seen| color_distance(seen, &color) > 26.0) {
+            dominant.push(color);
+        }
+        if dominant.len() >= 8 {
+            break;
+        }
+    }
+    let lead = *dominant.first()?;
+    let mut palette = if dark { kodemo_dark() } else { kodemo_light() };
+    palette.dark = dark;
+
+    // Surfaces follow the wallpaper hue at calmer brightness levels, so text
+    // stays readable even when the picture is bright and busy.
+    palette.bg = toward_luma(lead, if dark { 25.0 } else { 238.0 });
+    palette.editor = toward_luma(palette.bg, if dark { 21.0 } else { 245.0 });
+    palette.panel = toward_luma(palette.bg, if dark { 34.0 } else { 228.0 });
+    palette.panel_alt = toward_luma(palette.bg, if dark { 45.0 } else { 214.0 });
+    palette.titlebar = toward_luma(palette.bg, if dark { 17.0 } else { 231.0 });
+    palette.activity = palette.titlebar;
+    palette.input_bg = palette.panel_alt;
+    palette.tab_active = palette.panel_alt;
+    palette.tab_inactive = palette.panel;
+
+    // Accent: the most saturated frequent color, lifted enough to read on the
+    // chosen surface. A grey picture keeps the standard accent.
+    let accent_source = dominant
+        .iter()
+        .copied()
+        .max_by(|a, b| {
+            saturation(*a)
+                .partial_cmp(&saturation(*b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .unwrap_or(lead);
+    let accent = if saturation(accent_source) < 0.18 {
+        if dark { c(0x22d3ee) } else { c(0x0e7490) }
+    } else {
+        let color = mix(toward_luma(accent_source, if dark { 160.0 } else { 105.0 }), accent_source, 0.45);
+        if dark {
+            toward_luma(color, luma(color).clamp(120.0, 205.0))
+        } else {
+            toward_luma(color, luma(color).clamp(55.0, 135.0))
+        }
+    };
+    palette.accent = accent;
+    palette.accent_fg = if luma(accent) > 140.0 {
+        toward_luma(accent, 15.0)
+    } else {
+        Color32::from_rgb(250, 252, 255)
+    };
+    palette.fg = if dark {
+        mix(Color32::from_rgb(244, 247, 252), palette.bg, 0.06)
+    } else {
+        mix(Color32::from_rgb(18, 22, 30), palette.bg, 0.05)
+    };
+    palette.fg_muted = mix(palette.fg, palette.bg, 0.38);
+    palette.fg_faint = mix(palette.fg, palette.bg, 0.58);
+    palette.activity_fg = palette.fg;
+    palette.border = mix(palette.bg, palette.fg, 0.13);
+    palette.border_strong = mix(palette.bg, palette.fg, 0.24);
+    palette.hover = mix(palette.panel, palette.accent, 0.17);
+    palette.selection = mix(palette.panel, palette.accent, 0.38);
+    palette.active_line = if dark {
+        Color32::from_rgba_premultiplied(255, 255, 255, 10)
+    } else {
+        Color32::from_rgba_premultiplied(0, 0, 0, 8)
+    };
+    palette.gutter = palette.fg_faint;
+    palette.tab_fg = palette.fg;
+    palette.tab_fg_inactive = palette.fg_muted;
+    palette.statusbar = toward_luma(mix(accent, palette.bg, 0.45), if dark { 76.0 } else { 92.0 });
+
+    // Syntax colors keep their meaning and pick up a little of the wallpaper
+    // accent, with brightness pushed into a readable band over the editor.
+    let readable = |color: Color32| -> Color32 {
+        let tinted = mix(color, accent, 0.20);
+        if dark {
+            if luma(tinted) < 125.0 {
+                toward_luma(tinted, 152.0)
+            } else {
+                tinted
+            }
+        } else if luma(tinted) > 150.0 {
+            toward_luma(tinted, 95.0)
+        } else {
+            tinted
+        }
+    };
+    palette.syntax_keyword = readable(palette.syntax_keyword);
+    palette.syntax_string = readable(palette.syntax_string);
+    palette.syntax_comment = readable(palette.syntax_comment);
+    palette.syntax_number = readable(palette.syntax_number);
+    palette.syntax_function = readable(palette.syntax_function);
+    palette.syntax_type = readable(palette.syntax_type);
+    palette.syntax_variable = readable(palette.syntax_variable);
+    palette.syntax_macro = readable(palette.syntax_macro);
+    palette.syntax_operator = readable(palette.syntax_operator);
+    palette.syntax_tag = readable(palette.syntax_tag);
+    palette.syntax_attribute = readable(palette.syntax_attribute);
+    palette.syntax_property = readable(palette.syntax_property);
+    palette.syntax_constant = readable(palette.syntax_constant);
+    palette.error = readable(palette.error);
+    palette.warning = readable(palette.warning);
+    palette.success = readable(palette.success);
+    palette.info = readable(palette.info);
+    Some(palette)
 }
 
 pub fn builtin(name: &str) -> Option<ThemePalette> {
@@ -115,6 +391,7 @@ pub fn builtin(name: &str) -> Option<ThemePalette> {
         "Tokyo Night" => tokyo_night(),
         "Kodemo Ocean" => kodemo_ocean(),
         "AMOLED Black" => amoled_black(),
+        "High Contrast" => high_contrast(),
         "GTK Native" => native_gtk_palette(),
         "Qt Native" => native_qt_palette(),
         _ => return None,
@@ -613,6 +890,57 @@ fn amoled_black() -> ThemePalette {
         syntax_property: c(0x7dcfff),
         syntax_constant: c(0xffb86c),
     }
+}
+
+/// Pure black surfaces with bright text, white borders and a yellow accent,
+/// so every label and control keeps a strong contrast ratio.
+fn high_contrast() -> ThemePalette {
+    let mut palette = kodemo_dark();
+    palette.dark = true;
+    palette.bg = Color32::BLACK;
+    palette.panel = Color32::BLACK;
+    palette.panel_alt = c(0x101010);
+    palette.editor = Color32::BLACK;
+    palette.titlebar = Color32::BLACK;
+    palette.statusbar = c(0x1a1a1a);
+    palette.activity = Color32::BLACK;
+    palette.activity_fg = Color32::WHITE;
+    palette.border = c(0x8a8a8a);
+    palette.border_strong = Color32::WHITE;
+    palette.fg = Color32::WHITE;
+    palette.fg_muted = c(0xe6e6e6);
+    palette.fg_faint = c(0xc8c8c8);
+    palette.accent = c(0xffff00);
+    palette.accent_fg = Color32::BLACK;
+    palette.hover = c(0x262600);
+    palette.selection = c(0x1f4f8f);
+    palette.active_line = Color32::from_rgba_premultiplied(255, 255, 255, 24);
+    palette.gutter = c(0xd0d0d0);
+    palette.input_bg = c(0x101010);
+    palette.tab_active = c(0x1a1a1a);
+    palette.tab_inactive = Color32::BLACK;
+    palette.tab_fg = Color32::WHITE;
+    palette.tab_fg_inactive = c(0xe6e6e6);
+    palette.scrollbar = Color32::from_rgba_premultiplied(255, 255, 255, 120);
+    palette.scrollbar_hover = Color32::from_rgba_premultiplied(255, 255, 0, 200);
+    palette.error = c(0xff8080);
+    palette.warning = c(0xffe066);
+    palette.success = c(0x66ff99);
+    palette.info = c(0x66ccff);
+    palette.syntax_keyword = c(0xffff66);
+    palette.syntax_string = c(0x99ff99);
+    palette.syntax_comment = c(0xb8b8b8);
+    palette.syntax_number = c(0xffcc99);
+    palette.syntax_function = c(0x99ddff);
+    palette.syntax_type = c(0x66ffcc);
+    palette.syntax_variable = c(0xfff2b3);
+    palette.syntax_macro = c(0xffb3ff);
+    palette.syntax_operator = Color32::WHITE;
+    palette.syntax_tag = c(0xff99cc);
+    palette.syntax_attribute = c(0xffcc99);
+    palette.syntax_property = c(0x99ddff);
+    palette.syntax_constant = c(0xffcc99);
+    palette
 }
 
 fn monokai() -> ThemePalette {
@@ -1257,6 +1585,7 @@ mod tests {
             "Dracula",
             "Tokyo Night",
             "AMOLED Black",
+            "High Contrast",
             "GTK Native",
             "Qt Native",
         ] {
@@ -1264,8 +1593,21 @@ mod tests {
             assert!(builtin(name).is_some(), "theme {name} does not resolve");
         }
         assert_eq!(builtin("AMOLED Black").unwrap().bg, Color32::BLACK);
+        let high = builtin("High Contrast").unwrap();
+        assert!(high.dark);
+        assert_eq!(high.fg, Color32::WHITE);
+        assert_eq!(high.bg, Color32::BLACK);
         assert!(!builtin("Gruvbox Light").unwrap().dark);
         assert!(builtin("Solarized Dark").unwrap().dark);
+    }
+
+    #[test]
+    fn wallpaper_theme_is_registered_and_falls_back_without_an_image() {
+        assert!(theme_names().contains(&"Wallpaper"));
+        let mut settings = Settings::default();
+        settings.theme = "Wallpaper".to_owned();
+        settings.editor_wallpaper = None;
+        assert_eq!(resolve(&settings).bg, kodemo_dark().bg);
     }
 
     #[test]
@@ -1468,7 +1810,7 @@ pub fn install_fonts_with_options(
 
     let mut style = (*ctx.style()).clone();
     style.text_styles = [
-        (TextStyle::Small, FontId::new(11.5, FontFamily::Proportional)),
+        (TextStyle::Small, FontId::new((ui_size * 0.77).max(11.5), FontFamily::Proportional)),
         (TextStyle::Body, FontId::new(ui_size, FontFamily::Proportional)),
         (TextStyle::Button, FontId::new(ui_size, FontFamily::Proportional)),
         (TextStyle::Heading, FontId::new((ui_size + 6.0).max(18.0), FontFamily::Proportional)),
@@ -1570,7 +1912,7 @@ pub fn apply_style(ctx: &egui::Context, settings: &Settings, p: &ThemePalette) {
     style.spacing.scroll.bar_outer_margin = 0.0;
     style.spacing.scroll.floating_width = 4.0;
     style.spacing.scroll.dormant_background_opacity = 0.0;
-    style.animation_time = if settings.animations { 0.16 } else { 0.0 };
+    style.animation_time = if settings.animations_enabled() { 0.16 } else { 0.0 };
     style.visuals.widgets.noninteractive.expansion = 0.0;
     ctx.set_style(style);
 }

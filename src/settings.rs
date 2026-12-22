@@ -68,6 +68,16 @@ pub struct EnergyBackup {
     pub theme: String,
 }
 
+/// Theme and animation choices saved while Accessibility mode was on.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccessibilityBackup {
+    pub animations: bool,
+    pub theme: String,
+}
+
+/// Extra text size applied while Accessibility mode is on.
+pub const ACCESSIBILITY_TEXT_SCALE: f32 = 1.3;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -132,6 +142,8 @@ pub struct Settings {
     pub completion_delay_ms: u64,
     pub hover_previews: bool,
     pub hover_audio: bool,
+    /// Button, dialog and result sounds. Turned off, Kodemo starts no player.
+    pub ui_sounds: bool,
     pub terminal_height: f32,
     pub word_wrap: bool,
     pub minimap: bool,
@@ -143,10 +155,16 @@ pub struct Settings {
     pub php_port: u16,
     pub software_rendering: bool,
     pub energy_saver: bool,
+    /// Hides the side panels, status bar and tabs; they slide back when the
+    /// pointer touches the screen edge that owns them.
+    pub focus_mode: bool,
     pub energy_backup: Option<EnergyBackup>,
     pub custom_theme: Option<ThemePalette>,
     /// A TTF/OTF copied into Kodemo's config folder by the font importer.
     pub custom_font_path: Option<String>,
+    /// High contrast colors, no animations and larger text.
+    pub accessibility: bool,
+    pub accessibility_backup: Option<AccessibilityBackup>,
     /// Draw Kodemo's own title bar and window controls instead of the native
     /// decorations. Disabling it immediately restores the system frame.
     pub custom_titlebar: bool,
@@ -154,6 +172,17 @@ pub struct Settings {
     pub ui_roundness: u8,
     /// Strength of the drop shadows behind windows and popups, as a percentage.
     pub ui_shadow: u8,
+    /// Opacity of the code editor background, as a percentage. Below 100 the
+    /// wallpaper shows through.
+    pub editor_opacity: u8,
+    /// Blur of the wallpaper behind the code editor, in pixels (0 = sharp).
+    pub editor_blur: u8,
+    /// Opacity of the UI panels, as a percentage.
+    pub ui_opacity: u8,
+    /// Blur of the wallpaper behind the UI panels, in pixels (0 = sharp).
+    pub ui_blur: u8,
+    /// Editor wallpaper copied into Kodemo's config folder by the importer.
+    pub editor_wallpaper: Option<String>,
 }
 
 impl Default for Settings {
@@ -202,6 +231,7 @@ impl Default for Settings {
             completion_delay_ms: 320,
             hover_previews: true,
             hover_audio: true,
+            ui_sounds: true,
             terminal_height: 176.0,
             word_wrap: true,
             minimap: true,
@@ -212,12 +242,20 @@ impl Default for Settings {
             php_port: 8099,
             software_rendering: false,
             energy_saver: false,
+            focus_mode: false,
             energy_backup: None,
             custom_theme: None,
             custom_font_path: None,
+            accessibility: false,
+            accessibility_backup: None,
             custom_titlebar: false,
             ui_roundness: 8,
             ui_shadow: 100,
+            editor_opacity: 100,
+            editor_blur: 0,
+            ui_opacity: 100,
+            ui_blur: 0,
+            editor_wallpaper: None,
         }
     }
 }
@@ -297,9 +335,21 @@ impl Settings {
         }
         self.sidebar_width = self.sidebar_width.clamp(190.0, 520.0);
         self.ai_sidebar_width = self.ai_sidebar_width.clamp(240.0, 520.0);
-        self.terminal_height = self.terminal_height.clamp(100.0, 620.0);
+        // Same limits as the panel's drag range, so a saved height always fits.
+        self.terminal_height = self.terminal_height.clamp(150.0, 620.0);
         self.ui_roundness = self.ui_roundness.clamp(0, 16);
         self.ui_shadow = self.ui_shadow.min(200);
+        self.editor_opacity = self.editor_opacity.clamp(30, 100);
+        self.ui_opacity = self.ui_opacity.clamp(30, 100);
+        self.editor_blur = self.editor_blur.min(crate::wallpaper::MAX_BLUR);
+        self.ui_blur = self.ui_blur.min(crate::wallpaper::MAX_BLUR);
+        if self
+            .editor_wallpaper
+            .as_deref()
+            .is_some_and(|path| !Path::new(path).is_file())
+        {
+            self.editor_wallpaper = None;
+        }
         self.preview_port = self.preview_port.clamp(1024, 65500);
         self.php_port = self.php_port.clamp(1024, 65500);
         if self.php_port == self.preview_port {
@@ -319,6 +369,29 @@ impl Settings {
         if !crate::theme::theme_names().contains(&self.theme.as_str()) {
             self.theme = "Custom".to_owned();
         }
+    }
+
+    /// UI text size in pixels, enlarged while Accessibility mode is on.
+    pub fn ui_font_size(&self) -> f32 {
+        if self.accessibility {
+            (self.font_size * ACCESSIBILITY_TEXT_SCALE).min(30.0)
+        } else {
+            self.font_size
+        }
+    }
+
+    /// Editor and terminal text size, enlarged while Accessibility mode is on.
+    pub fn effective_editor_font_size(&self) -> f32 {
+        if self.accessibility {
+            (self.editor_font_size * ACCESSIBILITY_TEXT_SCALE).min(40.0)
+        } else {
+            self.editor_font_size
+        }
+    }
+
+    /// Animations stay off while Accessibility mode is on.
+    pub fn animations_enabled(&self) -> bool {
+        self.animations && !self.accessibility
     }
 
     pub fn push_recent_file(&mut self, path: &Path) {

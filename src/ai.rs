@@ -92,7 +92,6 @@ enum AiEvent {
     ModelDownloaded(Result<PathBuf, String>),
     Completion { seq: u64, result: Result<String, String> },
     Chat { seq: u64, result: Result<String, String> },
-    FileReview { seq: u64, result: Result<String, String> },
     ChatReady,
     ChatFailed(String),
 }
@@ -164,7 +163,10 @@ pub struct AiEngine {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ChatKind {
     Chat,
+    /// The Problems panel review: the answer is prose and is shown as is.
     Review,
+    /// The whole-file review: the answer is a list of line edits.
+    FileReview,
 }
 
 impl Drop for AiEngine {
@@ -572,6 +574,9 @@ impl AiEngine {
         match kind {
             ChatKind::Chat => self.chat_result = None,
             ChatKind::Review => self.review_result = None,
+            // The file review starts from the local pass instead of clearing
+            // its own output, so there is nothing to reset here.
+            ChatKind::FileReview => {}
         }
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1).max(1);
@@ -615,7 +620,8 @@ impl AiEngine {
 
     /// The document changed, so a pending or visible whole-file review no
     /// longer describes it. The model's answer, if one still arrives, is
-    /// ignored because its sequence was dropped.
+    /// ignored because its sequence was dropped; the chat slot is released
+    /// when that answer lands.
     pub fn cancel_review(&mut self) {
         self.file_review = None;
         self.review_seq = None;
@@ -623,6 +629,41 @@ impl AiEngine {
         // status it set would otherwise spin forever.
         if self.pending_seq.is_none() && self.status == AiStatus::Thinking {
             self.status = AiStatus::Ready;
+        }
+    }
+
+    /// Fold the model's review answer into the local one. Anything that does
+    /// not survive `parse_file_edits` is dropped, and a line the local pass
+    /// already covers keeps the local correction.
+    fn merge_file_review(&mut self, seq: u64, result: Result<String, String>) {
+        if self.review_seq != Some(seq) {
+            return;
+        }
+        self.review_seq = None;
+        match result {
+            Ok(raw) => {
+                let proposed = parse_file_edits(&raw, &self.review_source);
+                if proposed.is_empty() {
+                    return;
+                }
+                let review = self.file_review.get_or_insert_with(FileReview::default);
+                for edit in proposed {
+                    if review.edits.iter().any(|existing| existing.line == edit.line) {
+                        continue;
+                    }
+                    review.edits.push(edit);
+                    if review.edits.len() >= 6 {
+                        break;
+                    }
+                }
+                review.edits.sort_by_key(|edit| edit.line);
+                self.last_error = None;
+            }
+            Err(err) => {
+                // The local pass is still valid: a model timeout must not
+                // replace usable corrections with an error.
+                self.last_error = Some(err);
+            }
         }
     }
 
@@ -715,31 +756,11 @@ impl AiEngine {
                             match kind {
                                 ChatKind::Chat => self.chat_result = Some(result),
                                 ChatKind::Review => self.review_result = Some(result),
+                                ChatKind::FileReview => self.merge_file_review(seq, result),
                             }
                         }
                     }
                     self.last_activity = Instant::now();
-                }
-                Ok(AiEvent::FileReview { seq, result }) => {
-                    if self.review_seq == Some(seq) {
-                        self.review_seq = None;
-                        self.last_activity = Instant::now();
-                        match result {
-                            Ok(raw) => {
-                                let edits = parse_file_edits(&raw, &self.review_source);
-                                self.file_review = Some(FileReview { edits });
-                                self.last_error = None;
-                                if self.status == AiStatus::Thinking {
-                                    self.status = AiStatus::Ready;
-                                }
-                            }
-                            Err(err) => {
-                                self.file_review = Some(FileReview::default());
-                                self.status = AiStatus::Unavailable(err.clone());
-                                self.last_error = Some(err);
-                            }
-                        }
-                    }
                 }
                 Ok(AiEvent::Completion { seq, result }) => {
                     if self.pending_seq == Some(seq) {
@@ -815,7 +836,14 @@ impl AiEngine {
                             }
                             Err(err) => {
                                 self.last_error = Some(err.clone());
-                                self.status = AiStatus::Unavailable(err);
+                                // A slow or single failed request must not
+                                // switch ghost suggestions off for the rest of
+                                // the session; only an unreachable server does.
+                                self.status = if transient_ai_error(&err) {
+                                    AiStatus::Ready
+                                } else {
+                                    AiStatus::Unavailable(err)
+                                };
                             }
                         }
                     }
@@ -932,10 +960,14 @@ impl AiEngine {
             });
     }
 
-    /// Whole-file ghost review: send every line to the local model and ask
-    /// for a short list of edits on any line, not only at the caret. The
-    /// answer is parsed into insert/replace/delete operations that the editor
-    /// previews as ghost rows and applies only after an explicit accept.
+    /// Whole-file review. The local checks run immediately and always produce
+    /// the red lines and green corrections, so the feature never depends on a
+    /// model answer. When the Instruct server is already running it is asked
+    /// as well; its answer is validated and merged into the same list, and a
+    /// stale or nonsensical answer is dropped without hiding the local pass.
+    ///
+    /// Returns true only when the model was asked, because that is the part
+    /// with a wait attached.
     pub fn request_file_review(
         &mut self,
         text: &str,
@@ -945,18 +977,23 @@ impl AiEngine {
         if !self.enabled || self.review_seq.is_some() {
             return false;
         }
-        let needs_server = self.server.is_none()
-            && self.auto_start
-            && self.status == AiStatus::Off
-            && self.endpoint.contains("127.0.0.1");
-        if needs_server {
-            self.configure(settings);
-            if self.server.is_some() {
-                return false;
-            }
-        }
-        let lines: Vec<&str> = text.lines().collect();
+        let lines: Vec<String> = text.lines().map(str::to_owned).collect();
         if lines.is_empty() {
+            return false;
+        }
+        self.review_source = lines.clone();
+        // The instant pass: defects that can be proven by reading the line
+        // itself (see `local_file_review`).
+        self.file_review = Some(FileReview {
+            edits: local_file_review(&lines, language),
+        });
+        self.last_error = None;
+        // The model pass goes to the Instruct server with a real chat
+        // template. The Base FIM model cannot follow a review instruction at
+        // all: it answers with an echo of the file or a row of DELETE lines.
+        // The server is only used when it is already loaded, so a review never
+        // pays for loading a second model.
+        if !self.chat_ready() || self.chat_pending.is_some() {
             return false;
         }
         // Read the whole file, not an arbitrary head of it. Only the model's
@@ -974,48 +1011,37 @@ impl AiEngine {
             body.push_str(&numbered);
             shown += 1;
         }
-        let language_hint = language_preamble(language).unwrap_or_default();
         let total = lines.len();
-        let excerpt = if shown < total {
-            format!("The file has {total} lines; the first {shown} are numbered below.")
+        let user = if shown < total {
+            format!("The file has {total} lines; the first {shown} are numbered below.\n{body}")
         } else {
-            format!("The file has {total} lines and all of them are numbered below.")
+            format!("The file has {total} lines and all of them are numbered below.\n{body}")
         };
-        let prompt = format!(
-            "You are a senior {language_hint_name} engineer reviewing one complete file before a \
-             release. Read every numbered line first.\n\
-             Report only defects you can prove from the code: a crash, a panic or unwrap that can \
-             fail, a division or index without a guard, an unhandled error, a wrong API use, an \
-             off-by-one, dead or duplicated code.\n\
-             For each defect write the corrected line exactly as it belongs in the file, same \
-             indentation, ready to paste. A correction must keep the code doing its job; use DELETE \
-             only for code that can never run.\n\
-             One entry per line, no other text:\n\
-             12: let total = items.len();\n\
-             40: DELETE\n\
-             Rules: 1-based numbers below; at most 6 entries, worst defect first; never rewrite a \
-             line that is already correct; no markdown, no bullets, no explanations, no summary.\n\
-             {excerpt}\n\
-             {language_hint}{body}",
-            language_hint_name = language.display(),
+        let system = format!(
+            "You are a senior {} engineer reviewing one complete file before a release. \
+             Report only defects you can prove from the numbered code: a crash, a division or \
+             index without a guard, an unhandled error, a wrong API use, an off-by-one, dead or \
+             duplicated code. For each defect answer with the corrected line exactly as it belongs \
+             in the file, same indentation, ready to paste. Answer with one entry per line, either \
+             `12: <corrected line>` or `12: DELETE` for code that can never run. At most 4 entries, \
+             worst defect first. Never rewrite a line that is already correct. No markdown, no \
+             explanations, no summary. If the file has no defect, answer exactly: NO BUGS",
+            language.display()
         );
-        let endpoint = self.endpoint.clone();
-        let model = self.model.clone();
+        let endpoint = chat_completions_url(&self.chat_endpoint);
+        let model = self.chat_model.clone();
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1).max(1);
         self.review_seq = Some(seq);
-        self.file_review = None;
-        self.status = AiStatus::Thinking;
-        self.last_error = None;
-        self.review_source = lines.iter().map(|line| (*line).to_owned()).collect();
+        self.chat_pending = Some((seq, ChatKind::FileReview));
         let tx = self.tx.clone();
         let _ = thread::Builder::new()
             .name("kodemo-ai-review".to_owned())
             .spawn(move || {
-                // A review answer is a handful of lines; 220 tokens is plenty
-                // for six corrected lines and keeps the wait short.
-                let result = completion_request(&endpoint, &model, &prompt, 220, true, false, true);
-                let _ = tx.send(AiEvent::FileReview { seq, result });
+                // A review answer is a handful of lines; 160 tokens is plenty
+                // for four corrected lines and keeps the wait short.
+                let result = chat_request(&endpoint, &model, &system, &user, 160, 0.2);
+                let _ = tx.send(AiEvent::Chat { seq, result });
             });
         true
     }
@@ -1450,6 +1476,59 @@ fn completion_request(
         .ok_or_else(|| "The AI response did not contain a completion.".to_owned())
 }
 
+/// `/v1/chat/completions` for the server the engine already talks to. The chat
+/// template lives in the GGUF metadata, so this is the only way an Instruct
+/// model gets the system/user turns it was trained on.
+fn chat_completions_url(completion: &str) -> String {
+    let base = completion.trim_end_matches('/');
+    let base = base
+        .strip_suffix("/v1/completions")
+        .or_else(|| base.strip_suffix("/completion"))
+        .unwrap_or(base);
+    format!("{base}/v1/chat/completions")
+}
+
+/// One chat-templated request. Used by the whole-file review, where the
+/// instruction has to be understood rather than continued.
+fn chat_request(
+    endpoint: &str,
+    model: &str,
+    system: &str,
+    user: &str,
+    max_tokens: usize,
+    temperature: f32,
+) -> Result<String, String> {
+    let target = Endpoint::parse(endpoint)?;
+    let body = json!({
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "top_p": 0.9,
+        "stream": false,
+        "stop": ["<|im_end|>", "<|endoftext|>"],
+    });
+    let body = serde_json::to_string(&body).map_err(|e| format!("AI request JSON: {e}"))?;
+    // A whole-file review prefills the document and can take a while on a
+    // modest CPU; the request still gives up rather than hanging forever.
+    let (status, raw) = http_post_timeout(&target, body.as_bytes(), Duration::from_secs(300))?;
+    if !(200..300).contains(&status) {
+        let preview: String = raw.chars().take(240).collect();
+        return Err(format!("AI server returned HTTP {status}: {preview}"));
+    }
+    let value: Value =
+        serde_json::from_str(&raw).map_err(|e| format!("AI server returned invalid JSON: {e}"))?;
+    value
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .filter(|text| !text.trim().is_empty())
+        .ok_or_else(|| "The AI review returned no text.".to_owned())
+}
+
 fn completion_text(value: &Value) -> Option<String> {
     if let Some(text) = value.get("content").and_then(Value::as_str) {
         return Some(text.to_owned());
@@ -1625,6 +1704,233 @@ fn echoes_line(text: &str, line: &str) -> bool {
 /// `Line 12: code`, `12 - code` and fenced/markdown noise around them, and
 /// treats `DELETE`, `remove` or a lone `-` as a deletion. Invalid line numbers
 /// and no-op replacements are dropped instead of failing the whole review.
+/// Languages where `(`, `[` and `{` must close in the same order and where a
+/// closing bracket can never open a construct. Shell, Ruby, Perl and the
+/// indentation-only languages are deliberately absent: there a `)` can legally
+/// appear without a matching opener on the same nesting path.
+fn balances_brackets(language: Language) -> bool {
+    matches!(
+        language,
+        Language::Rust
+            | Language::Python
+            | Language::JavaScript
+            | Language::TypeScript
+            | Language::Css
+            | Language::Json
+            | Language::C
+            | Language::Cpp
+            | Language::Php
+            | Language::Java
+            | Language::Go
+            | Language::CSharp
+            | Language::Kotlin
+            | Language::Lua
+            | Language::Swift
+            | Language::Dart
+            | Language::Scala
+            | Language::Zig
+            | Language::Solidity
+            | Language::ObjectiveC
+            | Language::Groovy
+    )
+}
+
+/// What a bracket scan has to remember between lines: an open string, an open
+/// block comment, or an open Python triple-quoted string.
+#[derive(Default)]
+struct BracketState {
+    quote: Option<char>,
+    triple: Option<char>,
+    block_comment: bool,
+}
+
+fn starts_with(chars: &[char], at: usize, pattern: &[char]) -> bool {
+    chars.len() >= at + pattern.len() && chars[at..at + pattern.len()] == *pattern
+}
+
+/// Bracket depth change of one line and the position of the first closer that
+/// has nothing left to close, counting from `depth`. Strings and comments are
+/// skipped, so braces inside them never look like code.
+fn scan_brackets(
+    line: &str,
+    state: &mut BracketState,
+    language: Language,
+    depth: i32,
+) -> (i32, Option<usize>) {
+    let chars: Vec<char> = line.chars().collect();
+    let line_comment: &[char] = match language {
+        Language::Lua => &['-', '-'],
+        // CSS has no line comment, and `//` can appear in a URL.
+        Language::Css => &[],
+        _ => &['/', '/'],
+    };
+    let mut net = 0i32;
+    let mut running = depth;
+    let mut extra = None;
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        if let Some(quote) = state.quote {
+            if ch == '\\' {
+                index += 2;
+                continue;
+            }
+            if ch == quote {
+                state.quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        if let Some(quote) = state.triple {
+            let triple = [quote, quote, quote];
+            if starts_with(&chars, index, &triple) {
+                state.triple = None;
+                index += 3;
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        if state.block_comment {
+            if ch == '*' && chars.get(index + 1) == Some(&'/') {
+                state.block_comment = false;
+                index += 2;
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        // Python's `#` comments never appear in the other accepted languages
+        // except inside strings, which are already handled above.
+        if language == Language::Python && ch == '#' {
+            break;
+        }
+        if !line_comment.is_empty() && starts_with(&chars, index, line_comment) {
+            break;
+        }
+        if ch == '/' && chars.get(index + 1) == Some(&'*') {
+            state.block_comment = true;
+            index += 2;
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            let triple = [ch, ch, ch];
+            if matches!(language, Language::Python | Language::JavaScript | Language::TypeScript)
+                && starts_with(&chars, index, &triple)
+            {
+                state.triple = Some(ch);
+                index += 3;
+                continue;
+            }
+            state.quote = Some(ch);
+            index += 1;
+            continue;
+        }
+        match ch {
+            '(' | '[' | '{' => {
+                net += 1;
+                running += 1;
+            }
+            ')' | ']' | '}' => {
+                net -= 1;
+                running -= 1;
+                if running < 0 && extra.is_none() {
+                    extra = Some(index);
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    // A string left open at the end of the line is a syntax error of its own,
+    // and pretending it continued would make the next line look unbalanced.
+    state.quote = None;
+    (net, extra)
+}
+
+/// Defects a review can prove by reading the lines themselves. Deliberately
+/// narrow: one wrong correction costs more trust than a missed defect, so the
+/// only rule is an extra closing bracket, whose fix is unique.
+fn local_file_review(lines: &[String], language: Language) -> Vec<FileEdit> {
+    let mut edits: Vec<FileEdit> = Vec::new();
+    if !balances_brackets(language) {
+        return edits;
+    }
+    let mut state = BracketState::default();
+    let mut depth = 0i32;
+    for (index, line) in lines.iter().enumerate() {
+        let (net, extra) = scan_brackets(line, &mut state, language, depth);
+        let Some(position) = extra else {
+            depth = (depth + net).max(0);
+            continue;
+        };
+        let kept: String = line
+            .chars()
+            .enumerate()
+            .filter(|(at, _)| *at != position)
+            .map(|(_, character)| character)
+            .collect();
+        let kept = kept.trim_end().to_owned();
+        edits.push(FileEdit {
+            line: index,
+            // The line held nothing but that bracket: delete it whole.
+            text: if kept.trim().is_empty() { None } else { Some(kept) },
+        });
+        // Keep scanning after the fix as if it had been applied.
+        depth = (depth + net + 1).max(0);
+        if edits.len() >= 3 {
+            break;
+        }
+    }
+    edits
+}
+
+/// True when a line can be removed without changing what the program does: it
+/// repeats the line above, or it sits after a jump statement in the same
+/// block. Used to vet every `DELETE` a model proposes.
+fn provably_dead(lines: &[String], index: usize) -> bool {
+    let Some(line) = lines.get(index) else {
+        return false;
+    };
+    let trimmed = line.trim();
+    if trimmed.is_empty() || structural_line(trimmed) {
+        return false;
+    }
+    let Some(previous_index) = (0..index).rev().find(|at| !lines[*at].trim().is_empty()) else {
+        return false;
+    };
+    let previous = lines[previous_index].trim();
+    if previous == trimmed {
+        return true;
+    }
+    let indent = |text: &str| text.chars().take_while(|ch| ch.is_whitespace()).count();
+    let head = previous.split_whitespace().next().unwrap_or("");
+    let jump = matches!(
+        head.trim_end_matches(';'),
+        "return" | "break" | "continue" | "raise" | "throw" | "goto"
+    ) || head.starts_with("panic")
+        || head.starts_with("unreachable")
+        || head.starts_with("todo");
+    indent(line) >= indent(lines[previous_index].as_str()) && jump
+}
+
+/// A line whose deletion could not be the local fix a review proposes: a
+/// definition, an import, or the line that opens a block.
+fn structural_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.ends_with('{') || trimmed.ends_with(':') {
+        return true;
+    }
+    const HEADS: [&str; 22] = [
+        "def", "class", "fn", "impl", "struct", "enum", "trait", "mod", "use", "import",
+        "from", "package", "namespace", "interface", "function", "export", "async", "#include",
+        "#define", "#[", "@", "public",
+    ];
+    let head = trimmed.split_whitespace().next().unwrap_or("");
+    let head = head.trim_end_matches(['(', ':', '{', '=']);
+    HEADS.contains(&head)
+}
+
 fn parse_file_edits(raw: &str, lines: &[String]) -> Vec<FileEdit> {
     let line_count = lines.len();
     let mut edits: Vec<FileEdit> = Vec::new();
@@ -1654,6 +1960,30 @@ fn parse_file_edits(raw: &str, lines: &[String]) -> Vec<FileEdit> {
             lowered.as_str(),
             "delete" | "delete this line" | "remove" | "remove this line" | "-" | ""
         );
+        // A deletion has to be provable: a repeated line, or code that sits
+        // after a `return`/`break`/`raise` in the same block. Anything else
+        // could be live code, and a small model proposes `DELETE` for whole
+        // files when left unchecked.
+        if deletion && !provably_dead(lines, index) {
+            continue;
+        }
+        // Replacing code with a comment is not a correction.
+        if !deletion {
+            let comment = value.starts_with("//")
+                || value.starts_with('#')
+                || value.starts_with("/*")
+                || value.starts_with("--");
+            let original_comment = lines.get(index).is_some_and(|line| {
+                let trimmed = line.trim_start();
+                trimmed.starts_with("//")
+                    || trimmed.starts_with('#')
+                    || trimmed.starts_with("/*")
+                    || trimmed.starts_with("--")
+            });
+            if comment && !original_comment {
+                continue;
+            }
+        }
         let text = if deletion {
             None
         } else {
@@ -1765,6 +2095,16 @@ fn without_existing_lines(
     } else {
         Some(out)
     }
+}
+
+/// Errors that mean "that request failed" rather than "the AI is gone". A
+/// timeout or a 5xx from a loaded server is answered by simply asking again on
+/// the next keystroke.
+fn transient_ai_error(err: &str) -> bool {
+    err.contains("returned HTTP")
+        || err.contains("Could not read from the AI server")
+        || err.contains("Could not write to the AI server")
+        || err.contains("did not contain a completion")
 }
 
 fn http_post_timeout(
@@ -2200,7 +2540,13 @@ mod tests {
                    99: out of range\n\
                    12: duplicate line\n\
                    5: -";
-        let lines: Vec<String> = (1..=60).map(|n| format!("old line {n}")).collect();
+        let mut lines: Vec<String> = (1..=60).map(|n| format!("let item{n} = {n};")).collect();
+        // Line 39 jumps away, so line 40 can never run. Line 4 does the same
+        // for line 5. A deletion anywhere else is refused.
+        lines[38] = "    return value;".to_owned();
+        lines[39] = "    let unused = 1;".to_owned();
+        lines[3] = "return early;".to_owned();
+        lines[4] = "let dead = 0;".to_owned();
         let edits = parse_file_edits(raw, &lines);
         assert_eq!(edits.len(), 4);
         assert_eq!(edits[0].line, 11);
@@ -2234,6 +2580,77 @@ mod tests {
         // Restating a correct line, a placeholder and an ellipsis are all
         // rejected; the two identical suggestions for line 3 collapse.
         assert!(parse_file_edits(raw, &lines).is_empty());
+    }
+
+    #[test]
+    fn local_review_flags_an_extra_closing_bracket() {
+        let lines: Vec<String> = ["fn main() {", "    let x = 1;", "}", "}"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let edits = local_file_review(&lines, Language::Rust);
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].line, 3);
+        // The line held only the stray brace, so the correction is to remove it.
+        assert_eq!(edits[0].text, None);
+    }
+
+    #[test]
+    fn local_review_leaves_code_inside_strings_alone() {
+        let lines: Vec<String> = [
+            "fn main() {",
+            "    println!(\"}} {\");",
+            "    let text = ')';",
+            "}",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert!(local_file_review(&lines, Language::Rust).is_empty());
+    }
+
+    #[test]
+    fn local_review_keeps_the_rest_of_a_stray_closer_line() {
+        let lines: Vec<String> = ["let x = (1 + 2));", "let y = 3;"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let edits = local_file_review(&lines, Language::Rust);
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].line, 0);
+        assert_eq!(edits[0].text.as_deref(), Some("let x = (1 + 2);"));
+    }
+
+    #[test]
+    fn local_review_skips_languages_where_a_closer_opens_a_block() {
+        let lines: Vec<String> = ["case $x in", "a) echo hi;;", "esac"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert!(local_file_review(&lines, Language::Shell).is_empty());
+    }
+
+    #[test]
+    fn a_review_never_deletes_a_definition_or_an_import() {
+        let lines: Vec<String> = vec![
+            "import os".to_owned(),
+            "def run():".to_owned(),
+            "    return 1".to_owned(),
+        ];
+        // No line here is provably dead, so none of the deletions survive.
+        assert!(parse_file_edits("1: DELETE\n2: DELETE\n3: DELETE", &lines).is_empty());
+    }
+
+    #[test]
+    fn chat_endpoint_is_derived_from_the_completion_url() {
+        assert_eq!(
+            chat_completions_url("http://127.0.0.1:8091/completion"),
+            "http://127.0.0.1:8091/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_completions_url("http://127.0.0.1:8091/v1/completions/"),
+            "http://127.0.0.1:8091/v1/chat/completions"
+        );
     }
 
     #[test]

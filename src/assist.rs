@@ -89,11 +89,7 @@ pub fn snippet_at_cursor(text: &str, cursor: usize) -> Option<WordContext> {
         }
     }
     let prefix = &text[start_byte..byte];
-    if !prefix.starts_with("bs5")
-        && !prefix.starts_with("tw")
-        && !prefix.starts_with("tailwind")
-        && !prefix.starts_with("html5")
-    {
+    if !is_snippet_prefix(prefix) {
         return None;
     }
     Some(WordContext {
@@ -140,18 +136,52 @@ pub fn path_at_cursor(text: &str, cursor: usize) -> Option<WordContext> {
     })
 }
 
+/// Families whose trigger may be typed without a colon (`bs5` shows the whole
+/// page). Short names like `c` need the colon, or every word would match.
+const BARE_SNIPPET_FAMILIES: &[&str] = &["html5", "tailwind", "bs5", "tw"];
+
+/// Families that open a snippet only after a colon: `py:def`, `sql:join`.
+const CODE_SNIPPET_FAMILIES: &[&str] = &[
+    "c", "cpp", "cs", "dart", "go", "java", "js", "kt", "lua", "php", "py", "rb", "rs",
+    "sh", "sql", "swift", "ts",
+];
+
+fn is_snippet_prefix(prefix: &str) -> bool {
+    BARE_SNIPPET_FAMILIES
+        .iter()
+        .any(|family| prefix.starts_with(family))
+        || CODE_SNIPPET_FAMILIES
+            .iter()
+            .any(|family| prefix.len() > family.len() && prefix.starts_with(family) && prefix[family.len()..].starts_with(':'))
+}
+
+/// True for a trigger such as `py:def`. Code bodies are inserted byte for byte:
+/// the Portuguese replacements below are for HTML text, not for identifiers.
+fn is_code_trigger(trigger: &str) -> bool {
+    trigger
+        .split_once(':')
+        .is_some_and(|(family, _)| CODE_SNIPPET_FAMILIES.contains(&family))
+}
+
 pub fn snippet_completions(prefix: &str, limit: usize, lang: Lang) -> Vec<CompletionItem> {
     let mut items = Vec::new();
     for (trigger, body) in BOOTSTRAP_SNIPPETS
         .iter()
         .chain(TAILWIND_SNIPPETS)
         .chain(HTML5_SNIPPETS)
+        .chain(CODE_SNIPPETS)
     {
         if trigger.starts_with(prefix) {
             items.push(CompletionItem {
-                text: localize_snippet(body, lang),
+                text: if is_code_trigger(trigger) {
+                    (*body).to_owned()
+                } else {
+                    localize_snippet(body, lang)
+                },
                 label: Some(snippet_label(trigger, lang)),
-                detail: if trigger.starts_with("tw") || trigger.starts_with("tailwind") {
+                detail: if is_code_trigger(trigger) {
+                    "code"
+                } else if trigger.starts_with("tw") || trigger.starts_with("tailwind") {
                     "tailwind"
                 } else if lang.is_pt() {
                     "trecho"
@@ -753,6 +783,90 @@ const BOOTSTRAP_SNIPPETS: &[(&str, &str)] = &[
   <div><div class="text-body-secondary small">Monthly revenue</div><div class="fs-4 fw-semibold">€ 12,480</div></div>
 </div></div>"##,
     ),
+    (
+        "bs5:search-bar",
+        r##"<form class="d-flex" role="search">
+  <input class="form-control me-2" type="search" placeholder="Search" aria-label="Search">
+  <button class="btn btn-outline-primary" type="submit">Search</button>
+</form>"##,
+    ),
+    (
+        "bs5:card-grid",
+        r##"<div class="row row-cols-1 row-cols-sm-2 row-cols-lg-3 g-3">
+  <div class="col"><div class="card h-100"><div class="card-body"><h2 class="h6 card-title">Card title</h2><p class="card-text">A short description for this card.</p></div></div></div>
+  <div class="col"><div class="card h-100"><div class="card-body"><h2 class="h6 card-title">Card title</h2><p class="card-text">A short description for this card.</p></div></div></div>
+  <div class="col"><div class="card h-100"><div class="card-body"><h2 class="h6 card-title">Card title</h2><p class="card-text">A short description for this card.</p></div></div></div>
+</div>"##,
+    ),
+    (
+        "bs5:hero-split",
+        r##"<section class="container py-5">
+  <div class="row align-items-center g-5">
+    <div class="col-lg-6"><h1 class="display-5 fw-bold">Build something bold</h1><p class="lead text-body-secondary">A short, clear pitch for your project.</p><a class="btn btn-primary btn-lg" href="#">Get started</a></div>
+    <div class="col-lg-6"><div class="ratio ratio-4x3 bg-body-tertiary rounded-3"></div></div>
+  </div>
+</section>"##,
+    ),
+    (
+        "bs5:stats",
+        r##"<div class="row row-cols-2 row-cols-lg-4 g-3">
+  <div class="col"><div class="card h-100"><div class="card-body"><div class="text-body-secondary small">Revenue</div><div class="fs-4 fw-semibold">$12,480</div></div></div></div>
+  <div class="col"><div class="card h-100"><div class="card-body"><div class="text-body-secondary small">Users</div><div class="fs-4 fw-semibold">1,204</div></div></div></div>
+  <div class="col"><div class="card h-100"><div class="card-body"><div class="text-body-secondary small">Orders</div><div class="fs-4 fw-semibold">318</div></div></div></div>
+  <div class="col"><div class="card h-100"><div class="card-body"><div class="text-body-secondary small">Uptime</div><div class="fs-4 fw-semibold">99.98%</div></div></div></div>
+</div>"##,
+    ),
+    (
+        "bs5:signin",
+        r##"<main class="d-flex align-items-center justify-content-center min-vh-100 bg-body-tertiary">
+  <form class="card shadow-sm p-4" style="max-width: 380px; width: 100%">
+    <h1 class="h4 mb-3">Sign in</h1>
+    <div class="mb-3"><label for="signinEmail" class="form-label">Email</label><input id="signinEmail" type="email" class="form-control" required></div>
+    <div class="mb-3"><label for="signinPassword" class="form-label">Password</label><input id="signinPassword" type="password" class="form-control" required></div>
+    <button class="btn btn-primary w-100" type="submit">Sign in</button>
+  </form>
+</main>"##,
+    ),
+    (
+        "bs5:faq",
+        r##"<div class="accordion" id="faq">
+  <div class="accordion-item">
+    <h2 class="accordion-header"><button class="accordion-button" type="button" data-bs-toggle="collapse" data-bs-target="#faqOne">Question one</button></h2>
+    <div id="faqOne" class="accordion-collapse collapse show" data-bs-parent="#faq"><div class="accordion-body">Answer one.</div></div>
+  </div>
+  <div class="accordion-item">
+    <h2 class="accordion-header"><button class="accordion-button collapsed" type="button" data-bs-toggle="collapse" data-bs-target="#faqTwo">Question two</button></h2>
+    <div id="faqTwo" class="accordion-collapse collapse" data-bs-parent="#faq"><div class="accordion-body">Answer two.</div></div>
+  </div>
+</div>"##,
+    ),
+    (
+        "bs5:table-actions",
+        r##"<div class="table-responsive">
+  <table class="table table-hover align-middle">
+    <thead><tr><th scope="col">Name</th><th scope="col">Status</th><th scope="col" class="text-end">Actions</th></tr></thead>
+    <tbody>
+      <tr><td>Ada Lovelace</td><td><span class="badge text-bg-success">Active</span></td><td class="text-end"><button class="btn btn-sm btn-outline-secondary">Edit</button> <button class="btn btn-sm btn-outline-danger">Delete</button></td></tr>
+    </tbody>
+  </table>
+</div>"##,
+    ),
+    (
+        "bs5:toast-stack",
+        r##"<div class="toast-container position-fixed bottom-0 end-0 p-3">
+  <div class="toast show" role="status" aria-live="polite">
+    <div class="toast-header"><strong class="me-auto">Changes saved</strong><button type="button" class="btn-close" data-bs-dismiss="toast"></button></div>
+    <div class="toast-body">Your file is up to date.</div>
+  </div>
+</div>"##,
+    ),
+    (
+        "bs5:dashboard-layout",
+        r##"<div class="d-flex min-vh-100">
+  <aside class="bg-body-tertiary border-end p-3" style="width: 260px"><div class="fw-semibold">Kodemo</div><nav class="nav flex-column mt-3"><a class="nav-link active" href="#">Overview</a><a class="nav-link" href="#">Activity</a><a class="nav-link" href="#">Settings</a></nav></aside>
+  <main class="flex-grow-1 p-4"><h1 class="h3">Overview</h1><div class="card mt-3"><div class="card-body">Panel content.</div></div></main>
+</div>"##,
+    ),
 ];
 
 const TAILWIND_SNIPPETS: &[(&str, &str)] = &[
@@ -1012,6 +1126,680 @@ const TAILWIND_SNIPPETS: &[(&str, &str)] = &[
   <span class="relative h-6 w-11 rounded-full bg-slate-700 transition peer-checked:bg-indigo-500 peer-focus-visible:ring-2 peer-focus-visible:ring-indigo-400 peer-checked:after:translate-x-5 after:absolute after:left-0.5 after:top-0.5 after:h-5 after:w-5 after:rounded-full after:bg-white after:transition"></span>
   <span class="text-sm text-slate-300">Enable notifications</span>
 </label>"##,
+    ),
+    (
+        "tw:search-bar",
+        r##"<form class="flex items-center gap-2" role="search">
+  <input type="search" placeholder="Search" aria-label="Search" class="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-indigo-400 focus:outline-none">
+  <button class="rounded-lg bg-indigo-500 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-400">Search</button>
+</form>"##,
+    ),
+    (
+        "tw:card-grid",
+        r##"<section class="grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
+  <article class="rounded-2xl border border-slate-800 bg-slate-900 p-5"><h2 class="font-semibold text-white">Card title</h2><p class="mt-2 text-sm text-slate-400">A short description for this card.</p></article>
+  <article class="rounded-2xl border border-slate-800 bg-slate-900 p-5"><h2 class="font-semibold text-white">Card title</h2><p class="mt-2 text-sm text-slate-400">A short description for this card.</p></article>
+  <article class="rounded-2xl border border-slate-800 bg-slate-900 p-5"><h2 class="font-semibold text-white">Card title</h2><p class="mt-2 text-sm text-slate-400">A short description for this card.</p></article>
+</section>"##,
+    ),
+    (
+        "tw:table-actions",
+        r##"<div class="overflow-x-auto rounded-xl border border-slate-800">
+  <table class="w-full text-left text-sm">
+    <thead class="bg-slate-900 text-xs uppercase tracking-wide text-slate-400"><tr><th class="px-4 py-3">Name</th><th class="px-4 py-3">Status</th><th class="px-4 py-3 text-right">Actions</th></tr></thead>
+    <tbody class="divide-y divide-slate-800">
+      <tr><td class="px-4 py-3 text-slate-200">Ada Lovelace</td><td class="px-4 py-3"><span class="rounded-full bg-emerald-500/15 px-2 py-0.5 text-xs text-emerald-300">Active</span></td><td class="px-4 py-3 text-right"><button class="rounded-md border border-slate-700 px-2 py-1 text-xs text-slate-200 hover:bg-slate-800">Edit</button></td></tr>
+    </tbody>
+  </table>
+</div>"##,
+    ),
+    (
+        "tw:signup",
+        r##"<main class="grid min-h-screen place-items-center bg-slate-950 p-6">
+  <form class="w-full max-w-sm rounded-2xl border border-slate-800 bg-slate-900 p-7 shadow-2xl">
+    <h1 class="text-2xl font-bold text-white">Create account</h1>
+    <label class="mt-6 block text-sm text-slate-300">Name<input class="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white outline-none focus:border-indigo-400" required></label>
+    <label class="mt-4 block text-sm text-slate-300">Email<input type="email" class="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white outline-none focus:border-indigo-400" required></label>
+    <label class="mt-4 block text-sm text-slate-300">Password<input type="password" class="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white outline-none focus:border-indigo-400" required></label>
+    <button class="mt-6 w-full rounded-lg bg-indigo-500 py-2.5 font-medium text-white hover:bg-indigo-400">Sign up</button>
+  </form>
+</main>"##,
+    ),
+    (
+        "tw:faq",
+        r##"<section class="mx-auto max-w-2xl divide-y divide-slate-800">
+  <details class="group py-4" open><summary class="cursor-pointer list-none font-medium text-white">Question one</summary><p class="mt-2 text-sm text-slate-400">Answer one.</p></details>
+  <details class="group py-4"><summary class="cursor-pointer list-none font-medium text-white">Question two</summary><p class="mt-2 text-sm text-slate-400">Answer two.</p></details>
+</section>"##,
+    ),
+    (
+        "tw:testimonial",
+        r##"<figure class="max-w-xl rounded-2xl border border-slate-800 bg-slate-900 p-6">
+  <blockquote class="text-slate-200">The local model answered before I finished typing.</blockquote>
+  <figcaption class="mt-4 flex items-center gap-3"><div class="grid h-9 w-9 place-items-center rounded-full bg-indigo-500/20 font-semibold text-indigo-300">A</div><div><p class="text-sm font-medium text-white">Ada Lovelace</p><p class="text-xs text-slate-400">Engineer</p></div></figcaption>
+</figure>"##,
+    ),
+    (
+        "tw:cta",
+        r##"<section class="mx-auto max-w-4xl rounded-3xl border border-indigo-400/30 bg-indigo-500/10 px-8 py-12 text-center">
+  <h2 class="text-3xl font-bold text-white">Get started</h2>
+  <p class="mx-auto mt-3 max-w-md text-slate-300">A short, clear pitch for your project.</p>
+  <a href="#" class="mt-6 inline-block rounded-lg bg-indigo-500 px-5 py-3 font-medium text-white hover:bg-indigo-400">Learn more</a>
+</section>"##,
+    ),
+    (
+        "tw:timeline",
+        r##"<ol class="relative space-y-6 border-l border-slate-800 pl-6">
+  <li><span class="absolute -left-[5px] mt-2 h-2.5 w-2.5 rounded-full bg-indigo-400"></span><p class="text-sm font-medium text-white">Project created</p><p class="text-xs text-slate-400">Initial scaffold</p></li>
+  <li><span class="absolute -left-[5px] mt-2 h-2.5 w-2.5 rounded-full bg-emerald-400"></span><p class="text-sm font-medium text-white">First deploy</p><p class="text-xs text-slate-400">Published to production</p></li>
+</ol>"##,
+    ),
+    (
+        "tw:command-palette",
+        r##"<div class="mx-auto w-full max-w-lg overflow-hidden rounded-xl border border-slate-700 bg-slate-900 shadow-2xl">
+  <input type="search" placeholder="Search files  Ctrl+P" class="w-full border-b border-slate-800 bg-transparent px-4 py-3 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none">
+  <ul class="max-h-72 overflow-y-auto p-2 text-sm">
+    <li class="flex items-center justify-between rounded-md px-3 py-2 text-slate-200 hover:bg-slate-800">Open file<span class="text-xs text-slate-500">Enter</span></li>
+    <li class="flex items-center justify-between rounded-md px-3 py-2 text-slate-200 hover:bg-slate-800">Toggle sidebar<span class="text-xs text-slate-500">Ctrl+B</span></li>
+  </ul>
+</div>"##,
+    ),
+    (
+        "tw:empty-state",
+        r##"<div class="grid place-items-center gap-3 rounded-2xl border border-dashed border-slate-700 px-6 py-14 text-center">
+  <div class="grid h-11 w-11 place-items-center rounded-full bg-slate-800 text-slate-400">◇</div>
+  <h2 class="font-semibold text-white">Nothing here yet</h2>
+  <p class="max-w-sm text-sm text-slate-400">Create your first item to get started.</p>
+</div>"##,
+    ),
+    (
+        "tw:sticky-header",
+        r##"<header class="sticky top-0 z-20 border-b border-slate-800 bg-slate-950/85 backdrop-blur">
+  <div class="mx-auto flex max-w-6xl items-center justify-between px-6 py-3">
+    <span class="font-semibold text-white">Kodemo</span>
+    <nav class="flex items-center gap-4 text-sm text-slate-300"><a href="#" class="hover:text-white">Docs</a><a href="#" class="rounded-lg bg-indigo-500 px-3 py-1.5 font-medium text-white hover:bg-indigo-400">Open</a></nav>
+  </div>
+</header>"##,
+    ),
+];
+
+/// Snippets for the language the file is written in. The trigger carries a
+/// colon so it never collides with a word: `py:def`, `rs:fn`, `sql:join`.
+/// Bodies stay short and are inserted exactly as written, so the Portuguese
+/// label translation never touches code identifiers.
+const CODE_SNIPPETS: &[(&str, &str)] = &[
+    // JavaScript
+    (
+        "js:fetch",
+        r##"async function load(url) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return response.json();
+}"##,
+    ),
+    (
+        "js:dom",
+        r##"const element = document.querySelector('#target');
+element.addEventListener('click', (event) => {
+  event.preventDefault();
+  console.log(element.textContent);
+});"##,
+    ),
+    (
+        "js:debounce",
+        r##"function debounce(fn, wait = 200) {
+  let timer;
+  return (...args) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => fn(...args), wait);
+  };
+}"##,
+    ),
+    (
+        "js:storage",
+        r##"export function readSetting(key, fallback = null) {
+  try {
+    const raw = localStorage.getItem(`kodemo.${key}`);
+    return raw === null ? fallback : JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}"##,
+    ),
+    (
+        "js:class",
+        r##"export class Store {
+  #items = new Map();
+
+  get(key) {
+    return this.#items.get(key);
+  }
+
+  set(key, value) {
+    this.#items.set(key, value);
+    return value;
+  }
+}"##,
+    ),
+    (
+        "js:promise",
+        r##"const result = await new Promise((resolve, reject) => {
+  setTimeout(() => resolve('done'), 0);
+});"##,
+    ),
+    // TypeScript
+    (
+        "ts:interface",
+        r##"interface User {
+  id: number;
+  name: string;
+  email?: string;
+}"##,
+    ),
+    (
+        "ts:type",
+        r##"type Result<T> = { ok: true; value: T } | { ok: false; error: Error };"##,
+    ),
+    (
+        "ts:async",
+        r##"async function fetchUser(id: number): Promise<User> {
+  const response = await fetch(`/api/users/${id}`);
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return (await response.json()) as User;
+}"##,
+    ),
+    (
+        "ts:generic",
+        r##"export function groupBy<T, K extends string>(items: T[], key: (item: T) => K): Record<K, T[]> {
+  return items.reduce((groups, item) => {
+    const name = key(item);
+    (groups[name] ??= []).push(item);
+    return groups;
+  }, {} as Record<K, T[]>);
+}"##,
+    ),
+    // Python
+    (
+        "py:def",
+        r##"def name(argument: str) -> None:
+    """Short summary."""
+    print(argument)"##,
+    ),
+    (
+        "py:main",
+        r##"def main() -> int:
+    print('Hello, world!')
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())"##,
+    ),
+    (
+        "py:class",
+        r##"class Item:
+    def __init__(self, name: str, price: float) -> None:
+        self.name = name
+        self.price = price
+
+    def __repr__(self) -> str:
+        return f'Item({self.name!r}, {self.price!r})'"##,
+    ),
+    (
+        "py:dataclass",
+        r##"from dataclasses import dataclass
+
+
+@dataclass
+class User:
+    id: int
+    name: str
+    email: str | None = None"##,
+    ),
+    (
+        "py:try",
+        r##"try:
+    value = int(text)
+except ValueError as error:
+    print(f'Invalid number: {error}')
+else:
+    print(value)
+finally:
+    pass"##,
+    ),
+    (
+        "py:read",
+        r##"from pathlib import Path
+
+
+def read_lines(path: str) -> list[str]:
+    return Path(path).read_text(encoding='utf-8').splitlines()"##,
+    ),
+    (
+        "py:context",
+        r##"from contextlib import contextmanager
+
+
+@contextmanager
+def timer():
+    started = time.perf_counter()
+    try:
+        yield
+    finally:
+        print(f'{time.perf_counter() - started:.3f}s')"##,
+    ),
+    (
+        "py:async",
+        r##"import asyncio
+
+
+async def fetch_all(urls: list[str]) -> list[str]:
+    async with aiohttp.ClientSession() as session:
+        async with session.get(urls[0]) as response:
+            return [await response.text()]"##,
+    ),
+    // Rust
+    (
+        "rs:fn",
+        r##"fn name(argument: &str) -> String {
+    argument.to_owned()
+}"##,
+    ),
+    (
+        "rs:main",
+        r##"fn main() -> Result<(), Box<dyn std::error::Error>> {
+    println!("Hello, world!");
+    Ok(())
+}"##,
+    ),
+    (
+        "rs:struct",
+        r##"#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item {
+    pub name: String,
+    pub price: u64,
+}"##,
+    ),
+    (
+        "rs:impl",
+        r##"impl Item {
+    pub fn new(name: impl Into<String>, price: u64) -> Self {
+        Self { name: name.into(), price }
+    }
+}"##,
+    ),
+    (
+        "rs:enum",
+        r##"#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Idle,
+    Running,
+    Done,
+}"##,
+    ),
+    (
+        "rs:test",
+        r##"#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn it_works() {
+        assert_eq!(2 + 2, 4);
+    }
+}"##,
+    ),
+    (
+        "rs:match",
+        r##"match value {
+    Some(item) => println!("{item}"),
+    None => println!("nothing"),
+}"##,
+    ),
+    (
+        "rs:result",
+        r##"fn parse(text: &str) -> Result<u64, std::num::ParseIntError> {
+    text.trim().parse::<u64>()
+}"##,
+    ),
+    // Go
+    (
+        "go:main",
+        r##"package main
+
+import "fmt"
+
+func main() {
+	fmt.Println("Hello, world!")
+}"##,
+    ),
+    (
+        "go:func",
+        r##"func Sum(values []int) int {
+	total := 0
+	for _, value := range values {
+		total += value
+	}
+	return total
+}"##,
+    ),
+    (
+        "go:struct",
+        r##"type Item struct {
+	Name  string
+	Price float64
+}"##,
+    ),
+    (
+        "go:err",
+        r##"value, err := doWork()
+if err != nil {
+	return fmt.Errorf("do work: %w", err)
+}"##,
+    ),
+    (
+        "go:http",
+        r##"http.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	fmt.Fprint(w, `{"ok":true}`)
+})
+log.Fatal(http.ListenAndServe(":8080", nil))"##,
+    ),
+    // Java
+    (
+        "java:class",
+        r##"public class Item {
+    private final String name;
+    private final long price;
+
+    public Item(String name, long price) {
+        this.name = name;
+        this.price = price;
+    }
+}"##,
+    ),
+    (
+        "java:main",
+        r##"public static void main(String[] args) {
+    System.out.println("Hello, world!");
+}"##,
+    ),
+    (
+        "java:try",
+        r##"try (var reader = Files.newBufferedReader(path)) {
+    String line;
+    while ((line = reader.readLine()) != null) {
+        System.out.println(line);
+    }
+} catch (IOException error) {
+    System.err.println(error.getMessage());
+}"##,
+    ),
+    (
+        "java:stream",
+        r##"List<String> names = items.stream()
+    .filter(item -> item.isActive())
+    .map(Item::name)
+    .sorted()
+    .toList();"##,
+    ),
+    // C#
+    (
+        "cs:class",
+        r##"public sealed class Item
+{
+    public required string Name { get; init; }
+    public decimal Price { get; init; }
+}"##,
+    ),
+    (
+        "cs:main",
+        r##"static void Main(string[] args)
+{
+    Console.WriteLine("Hello, world!");
+}"##,
+    ),
+    (
+        "cs:try",
+        r##"try
+{
+    var text = File.ReadAllText(path);
+    Console.WriteLine(text.Length);
+}
+catch (IOException error)
+{
+    Console.Error.WriteLine(error.Message);
+}"##,
+    ),
+    // PHP
+    (
+        "php:class",
+        r##"final class Item
+{
+    public function __construct(
+        public readonly string $name,
+        public readonly float $price,
+    ) {}
+}"##,
+    ),
+    (
+        "php:function",
+        r##"function total(array $values): float
+{
+    return array_sum($values);
+}"##,
+    ),
+    (
+        "php:pdo",
+        r##"$pdo = new PDO('sqlite:' . __DIR__ . '/app.db', null, null, [
+    PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+]);
+$rows = $pdo->query('SELECT id, name FROM items')->fetchAll(PDO::FETCH_ASSOC);"##,
+    ),
+    // SQL
+    (
+        "sql:select",
+        r##"SELECT id, name, created_at
+FROM items
+WHERE active = 1
+ORDER BY created_at DESC
+LIMIT 20;"##,
+    ),
+    (
+        "sql:join",
+        r##"SELECT i.id, i.name, u.email
+FROM items i
+JOIN users u ON u.id = i.user_id
+WHERE u.active = 1;"##,
+    ),
+    (
+        "sql:insert",
+        r##"INSERT INTO items (name, price, created_at)
+VALUES (:name, :price, CURRENT_TIMESTAMP)
+RETURNING id;"##,
+    ),
+    (
+        "sql:update",
+        r##"UPDATE items
+SET name = :name, updated_at = CURRENT_TIMESTAMP
+WHERE id = :id;"##,
+    ),
+    (
+        "sql:create-table",
+        r##"CREATE TABLE IF NOT EXISTS items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    price REAL NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);"##,
+    ),
+    // Shell
+    (
+        "sh:loop",
+        r##"for file in *.txt; do
+    printf '%s\n' "$file"
+done"##,
+    ),
+    (
+        "sh:if",
+        r##"if [ -f "$path" ]; then
+    echo "found"
+else
+    echo "missing: $path" >&2
+    exit 1
+fi"##,
+    ),
+    (
+        "sh:function",
+        r##"log() {
+    printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >&2
+}"##,
+    ),
+    (
+        "sh:script",
+        r##"#!/usr/bin/env bash
+set -euo pipefail
+
+main() {
+    echo "Hello, world!"
+}
+
+main "$@""##,
+    ),
+    // Kotlin
+    (
+        "kt:fun",
+        r##"fun total(values: List<Int>): Int = values.sum()"##,
+    ),
+    (
+        "kt:class",
+        r##"data class Item(
+    val name: String,
+    val price: Long,
+)"##,
+    ),
+    (
+        "kt:when",
+        r##"when (state) {
+    State.Idle -> println("idle")
+    State.Running -> println("running")
+    State.Done -> println("done")
+}"##,
+    ),
+    // Swift
+    (
+        "swift:func",
+        r##"func total(_ values: [Int]) -> Int {
+    values.reduce(0, +)
+}"##,
+    ),
+    (
+        "swift:struct",
+        r##"struct Item: Identifiable {
+    let id = UUID()
+    var name: String
+    var price: Decimal
+}"##,
+    ),
+    // Ruby
+    (
+        "rb:class",
+        r##"class Item
+  attr_reader :name, :price
+
+  def initialize(name, price)
+    @name = name
+    @price = price
+  end
+end"##,
+    ),
+    (
+        "rb:each",
+        r##"items.each_with_index do |item, index|
+  puts "#{index}: #{item.name}"
+end"##,
+    ),
+    // Dart
+    (
+        "dart:main",
+        r##"void main() {
+  print('Hello, world!');
+}"##,
+    ),
+    (
+        "dart:class",
+        r##"class Item {
+  const Item({required this.name, required this.price});
+
+  final String name;
+  final double price;
+}"##,
+    ),
+    // Lua
+    (
+        "lua:function",
+        r##"local function total(values)
+  local sum = 0
+  for _, value in ipairs(values) do
+    sum = sum + value
+  end
+  return sum
+end"##,
+    ),
+    (
+        "lua:loop",
+        r##"for index, value in ipairs(items) do
+  print(index, value)
+end"##,
+    ),
+    // C and C++
+    (
+        "c:main",
+        r##"#include <stdio.h>
+
+int main(void) {
+    printf("Hello, world!\n");
+    return 0;
+}"##,
+    ),
+    (
+        "c:struct",
+        r##"typedef struct {
+    char name[64];
+    double price;
+} item_t;"##,
+    ),
+    (
+        "cpp:main",
+        r##"#include <iostream>
+
+int main() {
+    std::cout << "Hello, world!" << '\n';
+    return 0;
+}"##,
+    ),
+    (
+        "cpp:class",
+        r##"class Item {
+public:
+    explicit Item(std::string name, double price)
+        : name_(std::move(name)), price_(price) {}
+
+    const std::string& name() const { return name_; }
+    double price() const { return price_; }
+
+private:
+    std::string name_;
+    double price_;
+};"##,
+    ),
+    (
+        "cpp:vector",
+        r##"std::vector<int> values;
+values.reserve(16);
+for (const auto& value : values) {
+    std::cout << value << '\n';
+}"##,
     ),
 ];
 
@@ -2096,6 +2884,46 @@ mod tests {
         assert!(narrowed
             .iter()
             .all(|item| item.label.as_deref().is_some_and(|label| label.starts_with("bs5:"))));
+    }
+
+    #[test]
+    fn code_snippets_keep_their_body_in_portuguese() {
+        let items = snippet_completions("py:def", 4, Lang::Pt);
+        assert!(!items.is_empty());
+        assert!(items[0].text.contains("def name(argument: str)"));
+        assert!(items[0].text.contains("Short summary."));
+        assert!(!items[0].text.contains("Nome"));
+        assert_eq!(items[0].detail, "code");
+        let rust = snippet_completions("rs:fn", 4, Lang::Pt);
+        assert!(rust[0].text.contains("-> String"));
+    }
+
+    #[test]
+    fn code_snippet_triggers_need_a_colon() {
+        assert!(is_snippet_prefix("py:"));
+        assert!(is_snippet_prefix("sql:join"));
+        assert!(is_snippet_prefix("c:"));
+        assert!(!is_snippet_prefix("py"));
+        assert!(!is_snippet_prefix("card"));
+        assert!(!is_snippet_prefix("cc"));
+        assert!(is_code_trigger("ts:interface"));
+        assert!(!is_code_trigger("bs5:card"));
+    }
+
+    #[test]
+    fn every_snippet_trigger_is_unique() {
+        let mut triggers: Vec<&str> = BOOTSTRAP_SNIPPETS
+            .iter()
+            .chain(TAILWIND_SNIPPETS)
+            .chain(HTML5_SNIPPETS)
+            .chain(CODE_SNIPPETS)
+            .map(|(trigger, _)| *trigger)
+            .collect();
+        let total = triggers.len();
+        triggers.sort_unstable();
+        triggers.dedup();
+        assert_eq!(triggers.len(), total, "duplicate snippet trigger");
+        assert!(total >= 150, "snippet library shrank: {total}");
     }
 
     #[test]

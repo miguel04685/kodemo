@@ -133,6 +133,9 @@ impl HoverPreview {
         audio_enabled: bool,
         lang: Lang,
         palette: &ThemePalette,
+        wallpaper: &mut Option<crate::wallpaper::Wallpaper>,
+        blur: u8,
+        opacity: u8,
     ) {
         let target = if enabled {
             target.filter(|(path, _)| kind_for(path).is_some())
@@ -177,7 +180,7 @@ impl HoverPreview {
                 {
                     self.ensure_audio(&path);
                 }
-                self.show_audio(ctx, &path, row, lang, palette, audio_enabled);
+                self.show_audio(ctx, &path, row, lang, palette, audio_enabled, wallpaper, blur, opacity);
             }
             _ => {
                 self.poll_image(ctx);
@@ -197,7 +200,7 @@ impl HoverPreview {
                         ctx.request_repaint_after(Duration::from_millis(60));
                     }
                 }
-                self.show_image(ctx, &path, row, lang, palette, kind);
+                self.show_image(ctx, &path, row, lang, palette, kind, wallpaper, blur, opacity);
             }
         }
         self.reap_audio();
@@ -282,6 +285,9 @@ impl HoverPreview {
         lang: Lang,
         palette: &ThemePalette,
         kind: Kind,
+        wallpaper: &mut Option<crate::wallpaper::Wallpaper>,
+        blur: u8,
+        opacity: u8,
     ) {
         let cached = self
             .image
@@ -306,7 +312,7 @@ impl HoverPreview {
             None => (240.0, loading.then_some(96.0).unwrap_or(80.0)),
         };
         let pos = float_pos(ctx, row, width, height);
-        egui::Area::new(Id::new("kodemo-hover-image"))
+            let area = egui::Area::new(Id::new("kodemo-hover-image"))
             .order(Order::Tooltip)
             .interactable(false)
             .fixed_pos(pos)
@@ -435,6 +441,14 @@ impl HoverPreview {
                     }
                 });
             });
+            crate::wallpaper::paint_popup_blur(
+                ctx,
+                wallpaper,
+                blur,
+                opacity,
+                area.response.rect,
+                ctx.style().visuals.window_corner_radius.nw as f32,
+            );
     }
 
     fn ensure_video(&mut self, ctx: &egui::Context, path: &Path) {
@@ -651,6 +665,9 @@ impl HoverPreview {
         lang: Lang,
         palette: &ThemePalette,
         audio_enabled: bool,
+        wallpaper: &mut Option<crate::wallpaper::Wallpaper>,
+        blur: u8,
+        opacity: u8,
     ) {
         let playing = self.audio.as_ref().map(|a| a.path.as_path()) == Some(path);
         let name = file_name(path);
@@ -660,7 +677,7 @@ impl HoverPreview {
         let width = 272.0;
         let height = 104.0;
         let pos = float_pos(ctx, row, width, height);
-        egui::Area::new(Id::new("kodemo-hover-audio"))
+            let area = egui::Area::new(Id::new("kodemo-hover-audio"))
             .order(Order::Tooltip)
             .interactable(false)
             .fixed_pos(pos)
@@ -727,6 +744,14 @@ impl HoverPreview {
                     );
                 });
             });
+            crate::wallpaper::paint_popup_blur(
+                ctx,
+                wallpaper,
+                blur,
+                opacity,
+                area.response.rect,
+                ctx.style().visuals.window_corner_radius.nw as f32,
+            );
     }
 }
 

@@ -30,6 +30,7 @@ mod templates;
 mod terminal;
 mod theme;
 mod util;
+mod wallpaper;
 mod webview;
 mod welcome;
 
@@ -61,7 +62,7 @@ fn main() {
         return;
     }
     if args.iter().any(|arg| arg == "--setup") {
-        if args.iter().any(|arg| arg == "--tui") || std::env::var_os("DISPLAY").is_none() {
+        if args.iter().any(|arg| arg == "--tui") || !has_display() {
             setup_tui();
         } else {
             setup_gui::run();
@@ -122,7 +123,7 @@ fn main() {
         return;
     }
     if !settings.setup_complete
-        && std::env::var_os("DISPLAY").is_some()
+        && has_display()
         && !args.iter().any(|arg| arg == "--no-setup")
     {
         if args.iter().any(|arg| arg == "--software") {
@@ -141,6 +142,7 @@ fn main() {
         std::env::set_var("LIBGL_ALWAYS_SOFTWARE", "1");
     }
     sound::preload();
+    sound::set_enabled(settings.ui_sounds);
 
     // Pick a window that fits even when the window manager declines to
     // maximize the window (Xfce on small screens is known to do that).
@@ -261,7 +263,7 @@ fn print_help() {
     println!(
         "   {}  {}  {}",
         purple("◆"),
-        green("K O D E M O"),
+        green("KODEMO"),
         dim(&format!("native IDE · v{}", env!("CARGO_PKG_VERSION")))
     );
     println!("   {}", purple("────────────────────────────────────"));
@@ -543,8 +545,16 @@ impl eframe::App for ErrorApp {
     }
 }
 
+/// Whether a window server is reachable. A Wayland-only session may have no
+/// `DISPLAY` at all now that eframe talks to the compositor directly, so
+/// checking X11 alone would send those users to the text installer.
+fn has_display() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty())
+        || std::env::var_os("DISPLAY").is_some_and(|value| !value.is_empty())
+}
+
 fn run_error_window(message: &str) {
-    if std::env::var_os("DISPLAY").is_none() {
+    if !has_display() {
         return;
     }
     let message = message.to_owned();
@@ -560,10 +570,12 @@ fn run_error_window(message: &str) {
         options,
         Box::new(move |cc| {
             crate::theme::install_fonts(&cc.egui_ctx, 14.0, 13.0);
+            // Native 942x1670 pixels: no thumbnail, so the mascot keeps every
+            // pixel, colour and its sharpness; the mipmaps smooth the downscale.
             let art = image::load_from_memory(include_bytes!("../assets/kodemi-error.png"))
                 .ok()
                 .map(|image| {
-                    let image = image.thumbnail(320, 320).to_rgba8();
+                    let image = image.to_rgba8();
                     let size = [image.width() as usize, image.height() as usize];
                     eframe::egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw())
                 })
@@ -571,7 +583,12 @@ fn run_error_window(message: &str) {
                     cc.egui_ctx.load_texture(
                         "kodemi-error",
                         color,
-                        eframe::egui::TextureOptions::LINEAR,
+                        eframe::egui::TextureOptions {
+                            magnification: eframe::egui::TextureFilter::Linear,
+                            minification: eframe::egui::TextureFilter::Linear,
+                            mipmap_mode: Some(eframe::egui::TextureFilter::Linear),
+                            ..Default::default()
+                        },
                     )
                 });
             Ok(Box::new(ErrorApp {

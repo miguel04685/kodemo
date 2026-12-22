@@ -13,7 +13,7 @@ Written in 100% Rust · Built with egui · No Electron · No telemetry
 [![License](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](#license)
 [![Platform](https://img.shields.io/badge/platform-linux%20%7C%20windows%20%7C%20macos-lightgrey.svg)](#installation)
 
-[Features](#features) · [Requirements](#requirements) · [Installation](#installation) · [Building](#building-from-source) · [Packaging](#packaging-a-deb) · [Configuration](#configuration)
+[Features](#features) · [Requirements](#requirements) · [Installation](#installation) · [Building](#building-from-source) · [Packaging](#packaging) · [Configuration](#configuration)
 
 </div>
 
@@ -21,126 +21,86 @@ Written in 100% Rust · Built with egui · No Electron · No telemetry
 
 ## Why Kodemo?
 
-Most modern editors are built on Electron and quietly send usage data to a server. Kodemo is not.
-
 - **Native Rust binary.** One executable, no runtime, no Node.js.
-- **Lean on RAM.** Around 90 MB idle on Linux, and heavy features unload when idle.
-- **Zero telemetry.** Kodemo sends nothing to any server. Audit it yourself — it's open source.
-- **Runs on old hardware.** From OpenGL 2.0 GPUs to modern ones, with software fallback.
-- **Cross-platform.** Linux, Windows and macOS — same editor everywhere.
+- **Lean on RAM.** About 65 MB idle on Linux; heavy features unload when idle.
+- **Zero telemetry.** Kodemo sends nothing to any server.
+- **Runs on old hardware.** OpenGL 2.0 and newer, with automatic software fallback.
+- **Cross-platform source.** Linux packages today; Windows and macOS can be built from source.
 
 ---
 
 ## Features
 
-### 🖥️ Native and cross-platform
+### Editor
 
-Linux (`.deb`, AppImage), Windows (`.exe`), macOS (`.dmg`). Runs on OpenGL 2.0 hardware with automatic software-rendering fallback.
+VS Code–style layout with syntax highlighting, line numbers, word wrap, command palette, file tree, automatic bracket/quote closing, diacritics input, and a color popup for `#hex`, `rgb(...)` and CSS color names. Comment-aware highlighting skips keywords inside HTML, CSS, PHP, shell and other comment styles. `Ctrl+=` / `Ctrl+-` zoom only the editor text. Scroll over the tab strip to switch files. Drag to select; the wheel and scrollbars scroll. New files stay as unsaved buffers until `Ctrl+S`.
 
-### 📝 Editor
+### Languages and snippets
 
-VS Code–style layout, syntax highlighting, line numbers, font ligatures, command palette, file tree, right-click **Select All**, word wrap on by default, automatic HTML/bracket/quote closing, diacritics input, and a color popup that appears while you type `#hex`, `rgb(...)` or a CSS color name. Comment-aware highlighting ignores keywords inside HTML `<!-- -->`, CSS `/* */`, PHP `//`, `#` and `/* */` blocks, and other language comment styles. New files stay as unsaved buffers until **Ctrl+S**. Ctrl+= and Ctrl+- zoom only the editor text; the rest of the UI stays put. Scroll over the tab strip to switch files.
+Rust, Python, JavaScript, TypeScript, HTML, CSS, JSON, Markdown, TOML, YAML, Shell, SQL, C, C++, C#, Java, Go, PHP, Kotlin, Lua, Swift, Ruby, Dart, Scala, R, Perl, Elixir, Haskell, Zig, Nim, Julia, PowerShell, Assembly, Solidity, Objective-C and Groovy.
 
-Drag to select text immediately; use the mouse wheel, trackpad scrolling, or scrollbars to scroll the editor. Drag-to-scroll is disabled in the editor, including for touch.
+Word suggestions include keywords, standard-library names, identifiers from the open file and run commands. Snippets cover Emmet (`!`, `html:5`), **Bootstrap 5** (`bs5…`), **Tailwind CSS** (`tw…`) and colon-triggered **code snippets** (`js:fetch`, `ts:interface`, `py:def`, `rs:fn`, `go:main`, `java:class`, `cs:class`, `php:class`, `sql:join`, `sh:loop`, `kt:fun`, `swift:func`, `rb:class` and more) that are inserted exactly as written.
 
-### 🌍 Languages
+### Local AI ghost autocomplete
 
-Rust, Python, JavaScript, TypeScript, HTML, CSS, JSON, Markdown, TOML, YAML, Shell, SQL, C, C++, C#, Java, Go, PHP, Kotlin, Lua, Swift, Ruby, Dart, Scala, R, Perl, Elixir, Haskell, Zig, Nim, Julia, PowerShell, Assembly, Solidity, Objective-C and Groovy. Local word suggestions include language keywords, standard-library names, identifiers from the open file, and ready-to-run compile/test commands on an empty line. The AI ghost and suggestion list can appear together: use Up/Down and Tab or click to choose a word or the AI entry. Ctrl+Enter accepts the AI suggestion directly while the list is open; Esc dismisses the list.
+**Qwen 2.5 Coder 0.5B (Q4_0)** runs locally through `llama.cpp` — no cloud, no API key, no network after the one-time model download. FIM prompting, prompt caching, multi-line suggestions, duplicate filtering and an opaque bordered ghost chip. Tab accepts, `Ctrl+Enter` accepts while the list is open, Esc dismisses.
 
-### 🤖 Local AI ghost autocomplete
+The **AI sidebar** is a chat assistant (optional Qwen Coder Instruct model). It can propose create/modify/delete actions inside the workspace, shows a reviewable plan, and only writes after **Apply changes**. Full project generation happens in a fresh sandbox folder. `Run → Debug with AI` reviews the current file and lists problems under **Problems**. If no model is installed, enabling ghost text downloads it automatically through Hugging Face, hf-mirror or ModelScope.
 
-**Qwen 2.5 Coder 0.5B (code-only, Q4_0)** running locally via `llama.cpp`. No cloud, no API key, no network after the one-time model download. FIM prompting, context-aware multi-line suggestions, prompt caching, and a CPU priority boost for the local server. The sidebar shows the active GGUF and can switch between installed models.
+### Whole-file ghost review
 
-Ghost text fades in token by token in an opaque, bordered block, so it never sits transparently on top of the surrounding source. It retries with a wider prompt when Qwen is slow and stops after repeated failures instead of looping. The **AI sidebar** is a responsive chat assistant with the optional Qwen Coder **Instruct** model; it works without an open file. It can propose create/modify/delete actions inside the active workspace, shows a reviewable plan, and only writes files after **Apply changes**. Full project generation happens in a fresh sandbox folder chosen by the model, which then becomes the workspace, so it cannot overwrite user files. Run → **Debug with AI** reviews the current file and lists suspected problems under **Problems**, with red underlines on the named lines. If no model is installed, enabling ghost text downloads Q4_0 or Q4_K_M automatically through Hugging Face, hf-mirror or ModelScope, choosing the fastest reachable mirror. The installer can fetch the code model, the optional chat model, or both.
+`Ctrl+Shift+G` reviews the whole open file. Provable local defects are found in the same frame; changed lines are tinted red with `−`/`+` markers and the card shows the replacement. **Accept all** applies the edits; nothing changes before that. When the Instruct model is running it adds validated row-level suggestions.
 
-### 🌐 Built-in WebView
+### Built-in WebView and PHP server
 
-Embedded WebKitGTK panel for live-previewing HTML, CSS, and JS. Serves your workspace on a local port, or opens the last `.html` file directly with `file://` when no folder is open, so its relative assets still resolve. The header reports the live viewport resolution and aspect ratio. Soft mouse-wheel scrolling works over the whole page (X11 passive wheel grabs plus the JS bridge), hardware rendering lets WebKit use its GPU compositor, software mode disables DMABUF/compositing, and the helper **suspends when hidden**. The panel slides and fades in and out, and does not open at startup when no workspace exists.
+Embedded WebKitGTK preview for HTML, CSS and JS, served from a local port, with a live viewport size label, soft wheel scrolling and a helper that suspends when hidden. **Run → PHP server + Adminer** starts a user-local PHP dev server and opens Adminer in a WebView; if `php` or `sqlite3` are missing, a static PHP build with SQLite is downloaded to `~/.cache/kodemo/php`. **Import .sql as SQLite** converts a dump to a sibling `.sqlite` database.
 
-### 🐘 PHP server, SQLite and Adminer
+### Themes, wallpaper and transparency
 
-**Run → PHP server + Adminer** starts a user-local PHP development server for the workspace and opens the Adminer database manager in its own WebView. Running a `.php` file starts the same server and opens that page in the PHP preview, so requests behave like a normal XAMPP/Apache document root instead of running the file as a CLI script; the globe button switches the same panel back to Adminer. PHP is optional: if the machine has no `php` or `sqlite3`, Kodemo downloads a self-contained static PHP build (with SQLite) into `~/.cache/kodemo/php` and Adminer into the same cache, so nothing needs root or a package manager. Adminer is fetched from several mirrors (adminer.org and the latest GitHub release) with a progress bar, and the server only opens its WebView after it answers a real HTTP request, which avoids spurious “connection refused” pages. **Import .sql as SQLite** converts a dump into a sibling `.sqlite` database, using the `sqlite3` CLI when available and PHP's SQLite3 extension otherwise. Adminer uses its own stylesheet for maximum readability, and Energy Saver stops the server with the rest of Kodemo's background work.
+17 built-in themes, a theme built from the wallpaper colours, custom theme JSON import, custom TTF/OTF font import, AMOLED black mode, and an optional Kodemo-drawn title bar; every window edge still resizes. Click the Kodemo mark or name in the title bar to open its window menu: **Maximize** / **Restore**, **Minimize** and **Close Kodemo**. Drag the same block to move the window. **Settings → Appearance** offers:
 
-### 🎨 Themes and design tools
+- **Editor wallpaper** — import a PNG, JPEG, WebP, BMP or GIF image; it is copied into Kodemo's config folder.
+- **Editor transparency** and **UI transparency** — separate opacity for the code area and the panels, 30–100 %.
+- **Editor blur** and **UI blur** — separate wallpaper blur behind the editor and behind the UI, 0–24 px.
+- **Theme from wallpaper** — reads the main colours from the editor wallpaper and builds a full theme: dark or light surfaces, an accent colour, borders and readable syntax colours. Choosing another wallpaper updates the theme.
+- **Focus mode** — hides the side panels, status bar and tabs. They slide back when the mouse touches the edge that owns them: the left edge for the sidebar, the right edge for live preview and PHP, the bottom edge for the status bar and the top of the editor for the tab strip.
 
-17 built-in themes, custom theme JSON import, custom TTF/OTF font import, full light/dark support, an AMOLED black mode, and an optional Kodemo-drawn title bar with modern, responsive window controls. Even with the built-in title bar, **every edge and corner of the window still resizes**: Kodemo draws an invisible 6 px grip band around the viewport and forwards it to the window manager, with the matching resize cursor. **Settings → Appearance** exposes **Corner roundness** (0–16 px) and **Shadow intensity** (0–200 %), applied live to panels, tabs, buttons, popups and dialogs. The color popup is compact and repositions above the caret near the window edge, with a live type preview, editable HEX field, hue scrolling and preset swatches. **CSS Design Tools** (`Ctrl+Shift+D`) previews and inserts `border-radius`, `box-shadow` and `font-size` declarations with numeric pickers, a shadow preview and copy/insert actions.
+The picture is decoded once (capped at 1280 px) and the blur is computed on a small copy only when the slider moves, so the render loop stays one textured quad per region. The same blur and transparency apply to popup windows: dialogs, the quick-open panel, the colour picker, the file review card, hover previews, the brand menu and the title-bar menus paint the blurred wallpaper behind their rounded frame while they are open, and stop as soon as they close. Other appearance controls: **Corner roundness**, **Shadow intensity**, **UI sounds** and **Kodemo title bar**. **CSS Design Tools** (`Ctrl+Shift+D`) inserts `border-radius`, `box-shadow` and `font-size` declarations. The About window keeps its Keyboard shortcuts and Close buttons pinned to the bottom of the sheet on every tab, and the Find in Files sidebar uses the same margin on its left and right edges.
 
-### 🌍 Internationalization
+### Terminal and diagnostics
 
-**English**, **Brazilian Portuguese** and **Spanish** out of the box, with instant switching across menus, settings, dialogs, the About window and status messages. Accented Latin characters and emoji are supported in the editor. The setup wizard follows the machine's `LANG` (`pt*`, `es*`, otherwise English) when choosing its initial language, and new HTML files use the system locale for `<html lang="…">`.
+A small built-in shell with history and a workspace-relative folder. Drag the top edge of the panel to resize it (150–620 px, limited by the window height); the new height is saved and the next open or close slide travels exactly that height. The panel slides up from the bottom edge with the same motion as the sidebar, turned 90°: the body keeps its settled layout and is clipped by the moving edge, so the terminal never reflows or rewraps mid-slide, and the panel rests at the configured height instead of an old stored one. Compiler and interpreter output is parsed into **Problems** with counts in the status bar; click a problem to jump to the line. Missing programs are reported before Run/Compile with an apt-install offer through `pkexec`. The Explorer refreshes when a command finishes.
 
-### 🧠 Whole-file ghost review
+### Hover previews and media
 
-Inline ghost text completes the line you are typing. For changes elsewhere, `Ctrl+Shift+G` (View → **Review the whole file**, or the command palette) sends the entire open file to the local model and asks for a short list of insertions, replacements and deletions on **other lines**. The proposals appear in a floating card with the current line struck through next to each suggestion; **Accept all** applies them atomically and nothing changes until you accept. The parser tolerates loose local-model output (`12: code`, `Line 12: …`, `12: DELETE`, bullets and backticks) and ignores out-of-range or duplicate lines.
+Hover an image, SVG, video or audio file in the explorer, picker or an editor path to preview it at its real pixel size. Images and videos opened in the editor decode at full resolution (up to 4096 px, Lanczos, mipmapped). Videos play live frames through ffmpeg with optional sound through mpv.
 
-### 🖼️ Hover previews
+### UI sounds
 
-Hover an image, SVG, video or audio file in the explorer, file picker or an editor path. Images and SVGs render at their original aspect ratio with the **original pixel size** in the caption. Opening an image or video in the editor decodes the **full-resolution asset** (up to a GPU-safe 4096 px, Lanczos-resampled) and uploads it with mipmaps, instead of stretching the 320 px hover thumbnail; the bundled logo and About banner are also filtered with Lanczos and mipmapped, so no asset looks compressed or softened by bilinear scaling. MP4/MKV/WebM/AVI/MOV and other videos play live frames inside the hover card (looping through ffmpeg) with a short sound sample through mpv or ffplay. Long names wrap onto their own row so size and resolution never overlap. Audio uses a low-latency buffer, and video hover sound can be disabled in Settings.
+Every button and menu entry plays `click.wav`; buttons that open an input window play `prompt.wav`; buttons that show or hide a sidebar play `slide.wav`. One press plays one cue. Clips are mono 32 kHz PCM WAV embedded in the binary, mastered 12 dB below the originals. They are cached in `~/.cache/kodemo/sounds` (re-checked against the binary at startup) and played through `pw-play`, `paplay`, `aplay`, `mpv` or `ffplay`. Mute in **Settings → Appearance → UI sounds**.
 
-### 🛠️ Terminal and diagnostics
+### More
 
-Type any command in the built-in terminal and press Enter — `fastfetch`, `ls`, `git status`, a compiler or a script all behave like a normal shell, with history and a workspace-relative working folder. Commands can also be inserted from the editor's right-click menu (selection or file path included). Compiler and interpreter output is parsed into **Problems**, with the error/warning count in the status bar; click a problem to jump to its file and line. Before Run or Compile starts, Kodemo checks the command against `PATH`, so a missing executable (`python3`, `lua`, `node`, `gcc`, `javac`, `ruby`, `php` and many others) is reported immediately with every missing program in one dialog; the same detection also catches shell errors in bash, zsh, fish and dash wording. Kodemo offers to install the matching apt packages through `pkexec`, with the install streamed in the terminal. Errors and crashes have optional sound cues.
-
-The Explorer refreshes when a terminal command finishes, including plugin commands that generate project files.
-Click a file or folder in the Explorer, then use Up/Down to navigate, Shift+Up/Down or Shift-click to select a range, and Ctrl-click (Cmd-click on macOS) to toggle individual items. Delete opens a confirmation before permanently deleting the selected items, including folder contents.
-
-### Plugins
-
-Kodemo loads plugin manifests from `~/.local/share/kodemo/plugins/<plugin>/kodemo-plugin.json` and `<workspace>/.kodemo/plugins/<plugin>/kodemo-plugin.json` when the workspace opens. Plugins can add top-bar menus and folder context-menu actions. Top-bar actions run in the workspace; folder actions run in the folder clicked. Plugin scripts run with your user permissions, so install only plugins you trust. VS Code extensions cannot run directly in Kodemo.
-
-See the [plugin authoring guide](PLUGINS.md) for the manifest format and a complete example.
-
-### 🎨 Appearance and setup
-
-17 built-in themes, custom palettes, custom theme JSON and TTF import, three bundled UI font families (Inter, System Mono, Space Grotesk), an AMOLED black mode, and an optional built-in title bar. First-run setup is a three-step, responsive graphical wizard with live previews, or a text wizard (`kodemo --setup --tui`). The bundled Welcome project opens only on the first launch after installation; later launches reopen your last folder or start with a calm empty workspace (sidebar and WebView stay closed until a folder is opened). Settings can clear the cache or reinstall Kodemo from scratch.
-
-### 🔔 Updates and recovery
-
-Kodemo checks GitHub releases at startup and shows Kodemi the detective when a newer version or a missing local component is found. Unexpected crashes open a window with Kodemi and the error log in red instead of disappearing silently.
-
-### ⚡ Auto-scaffold
-
-Create an empty file and Kodemo fills in idiomatic boilerplate. One undo removes it. Multi-file scaffolds via `!axum`, `!react`, `!fastapi`.
-
-### 🧩 Snippets
-
-Emmet-compatible (`!`, `html:5`) plus a full **Bootstrap 5** library: `bs5` for the starter page and `bs5:navbar`, `bs5:card`, `bs5:form`, `bs5:modal`, `bs5:accordion`, `bs5:alert`, `bs5:badge`, `bs5:breadcrumb`, `bs5:button`, `bs5:button-group`, `bs5:carousel`, `bs5:collapse`, `bs5:dropdown`, `bs5:list-group`, `bs5:tabs`, `bs5:offcanvas`, `bs5:pagination`, `bs5:progress`, `bs5:spinner`, `bs5:table`, `bs5:toast`, `bs5:tooltip`, `bs5:input-group`, `bs5:floating-label`, `bs5:select`, `bs5:checks`, `bs5:range`, `bs5:validation`, `bs5:placeholder`, `bs5:figure`, `bs5:ratio`, `bs5:grid`, `bs5:hero`, `bs5:sidebar` and `bs5:footer`. **Tailwind CSS** is covered by `tw`, `tw:button`, `tw:card`, `tw:navbar`, `tw:hero`, `tw:alert`, `tw:badge`, `tw:form`, `tw:modal`, `tw:grid`, `tw:table`, `tw:dropdown`, `tw:tabs` and `tw:sidebar`. The trigger is included in each suggestion, and the popup shows the short trigger name instead of the full snippet body. File-name and path completion uses the workspace file list, and ghost suggestions don't hijack Enter — it always inserts a line break.
-
-### 🔋 Energy Saver
-
-Battery-aware profile that throttles CPU, suspends the WebView, and disables ghost text on low power. Fully configurable.
+- **Internationalization** — English, Português (Brasil) and Español, switchable live.
+- **Plugins** — manifests in `~/.local/share/kodemo/plugins/<name>` or `<workspace>/.kodemo/plugins/<name>` add top-bar menus and folder actions. See [PLUGINS.md](PLUGINS.md).
+- **Setup wizard** — three-step graphical wizard with a labeled progress bar, clickable theme swatches, a live editor preview, option cards for AI quality with a running download-size estimate, an install checklist and step status — or `kodemo --setup --tui`.
+- **Updates and recovery** — GitHub release check and a crash window with the error log.
+- **Energy Saver** — fewer animations, no ghost text, AMOLED black, WebView suspended and the PHP server stopped.
 
 ---
 
 ## Requirements
 
-Kodemo targets machines that other IDEs have left behind.
+| | Minimum | Recommended |
+| :--- | :--- | :--- |
+| CPU | 64-bit dual-core, 1.6 GHz | Quad-core 2.0 GHz |
+| RAM | 1 GB (2 GB with local AI) | 4 GB |
+| Disk | 40 MB without AI · ~450 MB with Q4_0 | 1 GB free |
+| GPU | OpenGL 2.0 or Mesa software rendering | OpenGL 3.3 |
+| Display | 1024 × 600 | — |
+| OS | Linux (X11 or Wayland), Windows 10, macOS 11 | Debian 12 / Ubuntu 22.04+, Windows 11, macOS 13+ |
 
-### Minimum
-
-| | |
-| :--- | :--- |
-| CPU | 64-bit dual-core, 1.6 GHz (x86-64 or ARM64) |
-| RAM | **1 GB** (2 GB recommended for the local AI) |
-| Disk | 40 MB without AI · **~450 MB** with the Q4_0 model · ~550 MB with Q4_K_M |
-| GPU | OpenGL 2.0, or Mesa's software renderer |
-| Display | 1024 × 600 |
-| OS | Linux (X11 or Wayland), Windows 10, macOS 11 |
-| Libraries | `libgl1`, `libx11-6`, `libxkbcommon0`, `libfontconfig1`, `libwebkit2gtk-4.1-0`, `curl` |
-| Media and UI helpers (required) | `ffmpeg`/`ffprobe` for SVG and video hover frames, `mpv` for hover sound and inline media, `pipewire-bin` or `pulseaudio-utils` for low-latency UI cues, `yad` or `zenity` for native file and folder dialogs |
-| Optional | `git` for the Git panel |
-
-### Recommended
-
-| | |
-| :--- | :--- |
-| CPU | Quad-core 2.0 GHz or better |
-| RAM | 4 GB |
-| Disk | 1 GB free for the editor, model and projects |
-| GPU | Any OpenGL 3.3-capable GPU |
-| OS | Debian 12 / Ubuntu 22.04 or newer, Windows 11, macOS 13+ |
-
-A 2-core / 1.5 GB machine (tested on a POSITIVO Intel Celeron B800 laptop) runs the editor and the 0.5B model comfortably even with WebKit preview open. Keeping a Electron-class browser open at the same time is what makes a small machine swap.
+Linux libraries and helpers: `libgl1`, `libx11-6`, `libxkbcommon0`, `libfontconfig1`, `libwebkit2gtk-4.1-0`, `curl`, `ffmpeg`/`ffprobe`, `mpv`, `pipewire-bin` or `pulseaudio-utils`, and `yad` or `zenity`. `git` is optional for the Git panel.
 
 ---
 
@@ -148,159 +108,19 @@ A 2-core / 1.5 GB machine (tested on a POSITIVO Intel Celeron B800 laptop) runs 
 
 ### Debian / Ubuntu
 
-Download the `.deb` for your architecture (`amd64` or `arm64`) and install it:
-
 ```sh
 sudo apt install ./Kodemo_0.1.0_amd64.deb
 ```
 
-The installer asks, through debconf:
-
-1. which **color theme** to start with;
-2. whether to use **hardware (OpenGL) or software rendering**;
-3. whether to enable the **WebKitGTK website preview** (`libwebkit2gtk-4.1-0` is a package dependency and is reused when already present);
-4. which **UI font** to use;
-5. whether to install the bundled **llama.cpp `llama-server`** and the local **Qwen Coder Q4_0** model now;
-6. whether to also install the optional **Instruct** model for the chat sidebar.
-
-After installation, the same choices are available in the three-step graphical wizard (appearance with live font/theme preview, local AI with resource warnings, then installs with progress). It opens automatically on first launch:
+The `.deb` installs the lowercase `kodemo` command and the `kodemo-webview` helper. Its post-install step opens the graphical setup wizard (`kodemo --setup-done`), where you pick theme, rendering mode, WebView preview, UI font and optional local AI models. The same choices are available later:
 
 ```sh
 kodemo --setup        # GUI wizard
-kodemo --setup --tui  # text wizard (neon truecolor banner)
+kodemo --setup --tui  # text wizard
 kodemo --no-setup     # skip the first-run check
 ```
 
-The final screen is centered and responsive; **Open Kodemo** launches the IDE directly. The package post-install step now launches that exact `kodemo --setup-done` window, so the `.deb` completion screen has the same 720 × 520 size, centered Kodemi artwork and type scale instead of a Yad notification with side-by-side content.
-
-Skip a model during setup and Kodemo will offer to download it the first time you enable ghost suggestions; the Instruct model can be added later from **Settings → Local AI**.
-
-Packages install the lowercase **`kodemo`** command (and the `kodemo-webview` helper). The capitalised **Kodemo** name is reserved for the desktop entry and package artifacts (`Kodemo_*.deb`, `Kodemo-*.tar.gz`, `Kodemo-*.AppImage`, `Kodemo-*.flatpak`):
-
-```sh
-kodemo ~/projects/my-app
-kodemo --help
-```
-
-### Other platforms
-
-Prebuilt Windows and macOS binaries are on the roadmap. For now, build from source.
-
----
-
-## Building from source
-
-### 1. Install the toolchain
-
-Rust **1.85 or newer**:
-
-```sh
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-# or: sudo apt install cargo rustc
-```
-
-Linux build dependencies:
-
-```sh
-sudo apt install build-essential pkg-config libgl1-mesa-dev libx11-dev \
-    libxkbcommon-dev libfontconfig1-dev libwebkit2gtk-4.1-dev \
-    curl
-```
-
-The WebKitGTK and `curl` runtime pieces are required for the embedded preview and model downloads. The `.deb` also depends on `ffmpeg`, `mpv`, `pipewire-bin | pulseaudio-utils` and `yad | zenity`: hover previews, inline media, UI sounds and the native file dialog now work out of the box instead of silently falling back. `git` stays optional for source control.
-
-### 2. Build
-
-```sh
-git clone https://github.com/miguel04685/kodemo.git
-cd kodemo
-cargo build --release --offline --bins
-```
-
-The `--offline` flag is supported and recommended for reproducible builds; delete it if you need Cargo to fetch crates for the first time.
-
-Binaries land in `target/release/`:
-
-- `kodemo` — the editor;
-- `kodemo-webview` — the WebKit helper (optional at runtime).
-
-Run it:
-
-```sh
-./target/release/kodemo
-./target/release/kodemo ~/projects/my-app
-```
-
-If the GPU driver refuses to create a context, Kodemo relaunches itself with Mesa's software rasterizer. Force it with:
-
-```sh
-kodemo --software
-```
-
-For a complete option list, including model download commands and the setup wizards:
-
-```sh
-kodemo --help
-```
-
-### 3. Test
-
-```sh
-cargo test --offline
-```
-
----
-
-## Packaging a .deb
-
-```sh
-./packaging/build-deb.sh
-```
-
-This builds both binaries, stages the desktop file, icons, the jumping Kodemi image and — when available — the bundled `llama.cpp` runtime, then writes:
-
-```
-target/Kodemo_0.1.0_amd64.deb
-```
-
-Cross-building is intentionally refused: the package embeds native shared libraries, so build the ARM64 package on an ARM64 machine (or in an ARM64 container). The same script then produces `Kodemo_0.1.0_arm64.deb`.
-
-Package contents, installation size and dependency prompts live in `packaging/debian/` (`control.in`, `postinst`, `templates`).
-
-### Portable tarball
-
-```sh
-./packaging/build-tarball.sh
-```
-
-Produces `target/Kodemo-0.1.0-linux-<arch>.tar.gz` with both lowercase binaries, the license, README, desktop file, icon and the locally bundled `llama.cpp` runtime when present.
-
-### AppImage
-
-```sh
-APPIMAGETOOL=/path/to/appimagetool ./packaging/build-appimage.sh
-```
-
-Produces `target/Kodemo-0.1.0-<arch>.AppImage`. The `AppRun` launcher puts `kodemo-webview` on `KODEMO_WEBVIEW_HELPER` and keeps the helper beside the editor. `appimagetool` is a build-time tool and is not bundled.
-
-### Flatpak
-
-```sh
-./packaging/build-flatpak.sh
-flatpak install --user target/Kodemo-0.1.0-<arch>.flatpak
-```
-
-The manifest is `packaging/flatpak/io.github.miguel04685.Kodemo.yml` (app ID `io.github.miguel04685.Kodemo`) and uses the GNOME 50 runtime so WebKitGTK is the runtime copy. It needs `org.flatpak.Builder` and `org.gnome.Sdk//50` installed:
-
-```sh
-flatpak install --user flathub org.flatpak.Builder org.gnome.Sdk//50
-```
-
-The Flatpak is built from the release binaries already in `target/release/`, so run the release build first (the script does it automatically).
-
-### Release artifacts for the first Alpha
-
-The current Linux AMD64 build produces:
+### Portable and Flatpak
 
 | Artifact | Path |
 | :--- | :--- |
@@ -309,101 +129,103 @@ The current Linux AMD64 build produces:
 | AppImage | `target/Kodemo-0.1.0-x86_64.AppImage` |
 | Flatpak bundle | `target/Kodemo-0.1.0-x86_64.flatpak` |
 
+```sh
+./Kodemo-0.1.0-x86_64.AppImage
+tar -xzf Kodemo-0.1.0-linux-x86_64.tar.gz && ./Kodemo-0.1.0-linux-x86_64/kodemo
+flatpak install --user target/Kodemo-0.1.0-x86_64.flatpak
+```
+
+---
+
+## Building from source
+
+Rust **1.85 or newer**:
+
+```sh
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+sudo apt install build-essential pkg-config libgl1-mesa-dev libx11-dev \
+    libxkbcommon-dev libfontconfig1-dev libwebkit2gtk-4.1-dev curl
+```
+
+```sh
+git clone https://github.com/miguel04685/kodemo.git
+cd kodemo
+cargo build --release --offline --bins   # binaries in target/release/
+cargo test --offline
+```
+
+Run it with `./target/release/kodemo [folder]`. If the GPU driver refuses a context, Kodemo relaunches with Mesa's software renderer; force it with `kodemo --software`. See `kodemo --help` for all options.
+
+---
+
+## Packaging
+
+```sh
+./packaging/build-deb.sh
+./packaging/build-tarball.sh
+APPIMAGETOOL=/path/to/appimagetool ./packaging/build-appimage.sh
+./packaging/build-flatpak.sh
+```
+
+The `.deb` and tarball embed the bundled `llama.cpp` runtime when it is present and are built per architecture. The Flatpak manifest is `packaging/flatpak/io.github.miguel04685.Kodemo.yml` and builds from the release binaries in `target/release/`.
+
 ---
 
 ## Configuration
 
-Settings live in `~/.config/kodemo/settings.json` (or `$XDG_CONFIG_HOME/kodemo/settings.json`) and can be edited by hand or through **File → Settings**.
-
-Useful environment variables:
+Settings live in `~/.config/kodemo/settings.json` (or `$XDG_CONFIG_HOME/kodemo/settings.json`) and in **File → Settings**.
 
 | Variable | Effect |
 | :--- | :--- |
-| `KODEMO_CONFIG_DIR` | Use a different settings folder (portable installs, tests) |
+| `KODEMO_CONFIG_DIR` | Use a different settings folder |
 | `KODEMO_WEBVIEW_HELPER` | Point at a specific `kodemo-webview` binary |
-| `KODEMO_LLAMA_SERVER` | Point at a specific `llama-server` binary (portable/AppImage builds set this) |
-| `KODEMO_SOFTWARE_CHILD` | Internal flag used by the software-rendering relaunch |
+| `KODEMO_LLAMA_SERVER` | Point at a specific `llama-server` binary |
+| `KODEMO_SOFTWARE_CHILD` | Internal flag for the software-rendering relaunch |
 | `LIBGL_ALWAYS_SOFTWARE=1` | Force Mesa's software renderer |
 
-Model files are discovered in `~/.local/share/kodemo/models/`; `llama-server` in `~/.local/share/kodemo/llama/`, `~/.local/bin/`, `/usr/lib/kodemo/llama/` or `PATH`.
+Models are discovered in `~/.local/share/kodemo/models/`; `llama-server` in `~/.local/share/kodemo/llama/`, `~/.local/bin/`, `/usr/lib/kodemo/llama/` or `PATH`. Imported fonts and wallpapers are copied into `fonts/` and `wallpapers/` inside the config folder.
 
 ---
 
 ## Performance
 
-Kodemo releases resources when they aren't in use:
-
 | State | Approximate memory |
 | :--- | :--- |
-| Idle, start page, AI off, no WebView | **~65 MB** (77 MB with the first-run missing-dependency popup) |
+| Idle, start page, AI off, no WebView | **~65 MB** |
 | Project open, AI off, WebView closed | **~100 MB** |
 | + Local AI loaded | **~400 MB** |
-| + WebView showing a real website | **~700 MB** |
-| **After AI unload + WebView suspend** | **~120 MB** |
+| + WebView showing a site | **~700 MB** |
+| After AI unload + WebView suspend | **~120 MB** |
 
-*Measured as RSS for the whole process tree on Linux (Hardware OpenGL, AMD/Intel Mesa driver). The CPU/RAM indicator in the top bar sums Kodemo, the WebView helper, the Qwen server and any terminal child process.*
+*RSS for the whole process tree on Linux (Mesa OpenGL). The CPU/RAM readout in the top bar sums every Kodemo process and its subprocesses: all Kodemo windows, the WebView helper, the Qwen server and any terminal child.*
 
 ---
 
-## Alpha release notes
+## Alpha highlights
 
-This first GitHub Alpha focuses on the details that make the editor feel finished:
+- **Editor wallpaper, transparency and blur** — separate controls for the code editor and the UI, with the wallpaper imported into Kodemo's config folder.
+- **Smooth panel slides** — sidebar, terminal, preview and PHP panels step one display frame at a time, so the edge moves the same distance on every frame; the terminal body is clipped by the moving edge instead of reflowing, and the slide follows the terminal's resized height.
+- **Popup blur** — the blur and transparency settings reach dialogs, menus, hover previews and the other popups, with no blurred patch left behind after a menu closes.
+- **Full-quality artwork** — the banner, the Kodemi mascots and the logo are drawn from their true-colour originals at native resolution with mipmaps, with no thumbnail or downscale baked in.
+- **Title bar menu and icon** — the Kodemo mark sits in the same column as the sidebar activity icons; clicking it offers Maximize, Minimize and Close Kodemo.
+- **Completion popup fix** — each suggestion is drawn once; one loop owns the rows.
+- **More snippets** — 9 Bootstrap, 10 Tailwind and 66 code snippets with colon triggers.
+- **Translation-sized buttons** — Run, CSS Apply and the wizard footer buttons measure their label.
+- **Focus Mode** — a setting that hides the side panels, status bar and tabs until the mouse touches the matching window edge.
+- **Theme from wallpaper** — builds a complete Kodemo theme from the dominant colours of the editor wallpaper.
+- **Setup wizard refresh** — theme swatch grid, live preview, AI option cards with a live size estimate and an install checklist.
+- **Quiet WAV cues** — click, prompt and slide clips at 12 dB below the originals, with a content-checked cache.
+- **Whole-file review** (`Ctrl+Shift+G`), **Spanish UI**, **plugins**, **PHP server + Adminer**, **Energy Saver** and a **tabbed About window**.
+- **Alpha limits** — Linux packages are `amd64` only; Windows and macOS builds are not shipped yet.
 
-- **Window resizing with the built-in title bar** — the frameless window now tracks the pointer within 6 px of every edge and corner, shows the correct resize cursor and starts a native `_NET_WM_MOVERESIZE` drag, so the internal window controls no longer cost you resize handles.
-- **True asset quality** — editor image/video viewing decodes at full resolution (capped at 4096 px) with Lanczos resampling and mipmapped textures; the logo and About banner are no longer downscaled to a soft 256/560 px copy.
-- **Appearance controls** — **Corner roundness** and **Shadow intensity** sliders in Settings drive every widget, tab, popup, modal and window shadow live.
-- **Continuous editor drag-scroll** — while a mouse selection is being dragged, the editor keeps scrolling when the pointer sits still above or below the text area, with speed ramping up to 2× the edge distance.
-- **Whole-file ghost review** (`Ctrl+Shift+G`) — Qwen reads the entire file before answering (only the model's own context limit trims the excerpt, from the end) and proposes replacements and deletions on specific lines. The lines it would change are underlined in red inside the editor, the card shows the current line struck through in red above its green replacement, and nothing is written until **Accept all**.
-- **Spanish** — full UI translation with the same instant switching as English and Portuguese, plus `es` detection in the setup wizard and CLI.
-- **Neon TUI** — `kodemo --help` and `kodemo --setup --tui` print a truecolor banner and blue/green/purple section headers (plain text when piped).
-- **About** — a tabbed, frosted modal (Overview / Story / Q&A / License) with a banner hero, version and runtime chips, device card, the Positivo Celeron B800 / 1.5 GB RAM story, a short Q&A and a plain-language explanation of the GNU GPL v3. It paints above every other floating surface.
-- **One slide animation** — the terminal panel now uses the sidebar's exact 180 ms cubic-out curve and clipping (no separate opacity fade), so both panels move like the same material.
-- **Modern chrome** — softer accent hover halos, rounded tabs that follow the roundness setting, a translucent tab hover wash, hairline status bar, and a roomier Bootstrap-5/Deepin-style spacing scale.
-
-- **Responsive chrome** — the Run/Executar button measures its label, CPU/RAM and Energy Saver indicators only appear at widths that leave room for search, and window controls are drawn as modern rounded hover targets.
-- **AI sidebar** — bubbles wrap inside both side gutters, the composer stacks vertically on narrow sidebars, the send button measures its label, and Enter sends only from the focused composer.
-- **Terminal** — the panel slides up from the bottom edge when it opens and slides back down when it closes, with the contents riding the moving edge instead of squeezing and fading. Arbitrary typed commands work with history, and missing interpreters/compilers trigger an apt-install prompt.
-- **Preview panel** — stable width, soft wheel scrolling, direct `file://` preview when no folder is open, and a live viewport resolution/aspect-ratio label.
-- **Editor input** accepts dead keys and composed diacritics (for example `á`, `é`, `ç`) on X11, including empty pre-edit events.
-- **Ghost autocomplete** is drawn as an opaque rounded chip with a border on one line, placed after existing text; Tab inserts the full multi-line suggestion. Suggestions are sampled a little hotter (with presence/frequency penalties) and any line already present in the document is dropped, so completions add new code instead of echoing the file. The default model is **Coder Base** rather than Instruct. Every answer is checked before it is shown: English sentences, guesses that close blocks the code never opened, and one-letter trailing noise are discarded instead of being drawn as ghost text.
-- **Memory with AI on** — the local model is released after four quiet minutes and restarted on the next keystroke; the server also runs an 8-bit KV cache so the context costs about half the RAM.
-- **Model installs** try every mirror (Hugging Face, hf-mirror, ModelScope), validate the GGUF magic bytes before installing, and the CLI download commands use the same fallbacks.
-- **Sidebars** — creating a folder switches to the explorer, the AI assistant keeps its own wider width, and the Send button wraps under the composer instead of overflowing at narrow widths.
-- **Tabs** — the active underline and scroll handles use the current palette, and one mouse-wheel notch moves exactly one tab with a short cooldown, so the strip no longer flashes through documents.
-- **Title bar search** grows to fill all free space and only shrinks when the CPU/RAM readout needs the room.
-- **Model downloads** use bartowski's Qwen 2.5 Coder 0.5B GGUF mirrors for Q4_0/Q4_K_M (the official Qwen base GGUF repo is private/401), and the Download button appears whenever the code model is absent, even if an Instruct model exists.
-- **Bootstrap 5 and Tailwind CSS snippets** cover the component libraries and display readable trigger labels in the popup.
-- **CSS Design Tools** add border-radius, box-shadow and font-size pickers with a live preview.
-- **PHP comments** (`//`, `#`, `/* */`) and HTML/CSS comment blocks are excluded from keyword highlighting.
-- **Video hover previews** play the video with ffmpeg instead of freezing on one frame, loop while hovered, and stop the decoder when the pointer leaves.
-- **Setup completion** places “Your setup is done!” exactly in the center of the window, both horizontally and vertically. The `.deb` post-install step launches that same `kodemo --setup-done` window instead of a Yad dialog, so both paths share the 720 × 520 layout and typography.
-- **UI sounds** use preloaded PCM WAV clips with low-latency players (`pw-play`, `paplay`, `aplay`, then `mpv`/`ffplay`), so success and error cues start without the previous MP3 delay.
-- **Ghost autocomplete, second pass** — suggestions are compared with collapsed whitespace, so a line rewritten with different indentation is still recognised as a duplicate; text that repeats the line being typed or the code already to the right of the caret is dropped, and an empty or all-duplicate answer is retried once with the same FIM anchors before the caret is left bare. A tiny line-spanning filter keeps the ghost chip from covering existing characters.
-- **Ghost autocomplete, third pass** — the prompt now starts at the top of the file (or at a whole-line boundary once the file outgrows the small context), so llama.cpp reuses its prompt cache instead of re-reading a shifting window, and only one request is in flight at a time: keystrokes during a slow answer no longer queue behind stale work. Measured on two old cores with Qwen 0.5B, a cached suggestion returns in ~0.3 s while a cold prompt prefills at ~13 tokens/s, which is why the inline window stays compact and the full-file read belongs to the explicit whole-file review.
-- **Butter-smooth terminal** — the terminal renders only the rows inside the viewport on a fixed row grid (thousands of lines no longer cost a layout pass each frame) and the wheel moves an eased scroll target, so output follows a frame-rate independent curve instead of jumping in discrete steps. Follow mode keeps the newest line in view until you scroll up.
-- **Popup close animations** — every dialog (About, Settings, Help, Quick Open, CSS Design Tools, maintenance/update, prompt, confirm, missing-tool and the inline colour picker) fades out over 130 ms with its backdrop and panel fill, matching the fade it gets on open; interactions are disabled while it fades.
-- **Start page** — the Recent heading and its “Close All” action are centred together on one 16 px baseline, over a centred block of recent files/folders that use 17 px rows with a 1 px gap, so the section lines up with the hero above and each remove button stays next to its name.
-- **Title bar** — the logo and “Kodemo” label are flush to the bar's own gutter with no extra horizontal margin, and the transparent matte around the icon is colour-bled from the mark so no pale rim can appear at any size or theme.
-- **Window fade-in** — measured from the first painted frame rather than process start, so the 220 ms fade actually appears instead of being consumed by font and model startup.
-- **Editor drag scroll** — dragging a selection past the top or bottom edge scrolls the view, with speed ramping the further the pointer moves beyond the edge.
-- **Mandatory media helpers** — the `.deb` now depends on `ffmpeg`, `mpv`, `pipewire-bin | pulseaudio-utils` and `yad | zenity`, so hover previews, inline audio/video, UI cues and the native picker are guaranteed present.
-- **Chrome details** — the title bar measures the logo and “Kodemo” label instead of using a fixed box, the sidebar search field wraps long queries mid-word, recent files/folders keep their remove button tight against the name, and the AI composer's Send button uses the high-contrast on-accent text colour.
-- **Asset cleanup** — the PNGs had semi-transparent white edge pixels left by background removal; those fringe pixels now take the colour of the neighbouring subject, removing the pale outline around Kodemi, the banner and the icon.
-- **About** keeps its creator note, “Made in Brazil 🇧🇷, with ❤️”, with the flag and heart painted as vectors so no emoji font is needed.
-- **Lower overhead** — the editor no longer clones the whole document on every frame to detect auto-close pairs, and the GL surface requests no depth, stencil or MSAA attachments so drivers pick their fastest config.
+Detailed package hashes and the complete change list are in the release notes for this alpha.
 
 ---
 
 ## License
 
-Kodemo is **free software** licensed under the **GNU General Public License, version 3 only** (`GPL-3.0-only`). See [`LICENSE`](LICENSE), which opens with Kodemo's copyright notice and a summary of bundled asset licenses before the full GPL text.
+Kodemo is **free software** licensed under the **GNU General Public License, version 3 only** (`GPL-3.0-only`). See [`LICENSE`](LICENSE).
 
-You may use, study, share and modify Kodemo under the GPL. **Proprietary use, proprietary redistribution and closed-source derivative works are not permitted.** If you distribute a modified Kodemo, you must provide its complete corresponding source under the same license.
+**Proprietary use, proprietary redistribution and closed-source derivative works are not permitted.** If you distribute a modified Kodemo, you must provide its complete corresponding source under the same license.
 
-Bundled third-party assets keep their own licenses:
-
-- **Inter**, **JetBrains Mono**, **Space Grotesk** — SIL Open Font License 1.1;
-- **Phosphor Icons** — MIT;
-- **llama.cpp**, when bundled in a package — MIT.
-
-The local Qwen model is downloaded separately and is subject to the Qwen license.
+Bundled third-party assets keep their own licenses: **Inter**, **JetBrains Mono**, **Space Grotesk** (SIL Open Font License 1.1); **Phosphor Icons** (MIT); **llama.cpp**, when bundled (MIT). The local Qwen model is downloaded separately under the Qwen license.

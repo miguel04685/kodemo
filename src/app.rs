@@ -184,6 +184,7 @@ enum ExplorerIntent {
 enum ImportKind {
     Theme,
     Font,
+    Wallpaper,
 }
 
 struct Document {
@@ -524,9 +525,26 @@ pub struct KodemoApp {
     next_doc_id: u64,
     activity: Activity,
     show_sidebar: bool,
+    /// Focus Mode reveal state for the auto-hidden chrome. Each value is true
+    /// while the pointer is near the edge that owns that piece of chrome.
+    focus_left_reveal: bool,
+    focus_right_reveal: bool,
+    focus_tabs_reveal: bool,
+    focus_status_reveal: bool,
     sidebar_resizing: bool,
     sidebar_visible_width: f32,
+    /// Linear 0..1 travel of the sidebar slide, advanced one display frame at
+    /// a time so the edge moves the same distance on every frame.
+    sidebar_slide: f32,
     show_panel: bool,
+    /// Same travel for the bottom panel, which slides vertically.
+    bottom_slide: f32,
+    /// Terminal height the stored panel layout was last made for, so a layout
+    /// left over from another size does not win over the setting.
+    bottom_height_applied: f32,
+    /// Recent frame durations, used to find the display's frame period.
+    frame_times: [f32; 15],
+    frame_time_at: usize,
     show_preview: bool,
     panel_tab: PanelTab,
     settings_open: bool,
@@ -593,6 +611,10 @@ pub struct KodemoApp {
     color_pick_fading: bool,
     ai_review: Vec<String>,
     ai_underlines: Vec<DiagnosticSpan>,
+    /// The line edits a whole-file review is showing, kept next to the red
+    /// spans so the editor can paint the green corrections and the deletion
+    /// markers without re-reading the engine.
+    ai_review_edits: Vec<FileEdit>,
     ghost_shown_at: Option<Instant>,
     ghost_attempts: u8,
     /// Whether the current whole-file review already painted its red lines.
@@ -635,9 +657,14 @@ pub struct KodemoApp {
     software: bool,
     logo: Option<egui::TextureHandle>,
     applied_font_size: f32,
+    applied_accessibility: bool,
     applied_font_family: String,
     applied_editor_font_family: String,
     applied_custom_font: Option<String>,
+    /// Decoded editor wallpaper, kept with its GPU textures while the path in
+    /// the settings does not change.
+    wallpaper: Option<crate::wallpaper::Wallpaper>,
+    wallpaper_applied: Option<String>,
     window_title: String,
     settings_dirty: bool,
     last_settings_save: Instant,
@@ -673,8 +700,8 @@ impl KodemoApp {
         let ctx = &cc.egui_ctx;
         theme::install_fonts_with_options(
             ctx,
-            settings.font_size,
-            settings.editor_font_size,
+            settings.ui_font_size(),
+            settings.effective_editor_font_size(),
             &settings.font_family,
             &settings.editor_font_family,
             settings
@@ -682,9 +709,13 @@ impl KodemoApp {
                 .as_deref()
                 .map(std::path::Path::new),
         );
-        let palette = theme::resolve(&settings);
+        let palette = resolve_palette(&settings);
         theme::apply_style(ctx, &settings, &palette);
         let logo = load_logo(ctx);
+        let wallpaper_applied = settings.editor_wallpaper.clone();
+        let wallpaper = wallpaper_applied.as_deref().and_then(|path| {
+            crate::wallpaper::Wallpaper::load(ctx, std::path::Path::new(path))
+        });
         let welcome_workspace = welcome::ensure_workspace();
         let first_run = !settings.welcome_shown;
         // Reopen the last folder if it still exists; otherwise start with an
@@ -717,7 +748,18 @@ impl KodemoApp {
             // An empty startup page is calmer and lighter: the explorer and
             // WebView only make sense once there is a folder to explore.
             show_sidebar: has_workspace,
+            focus_left_reveal: false,
+            focus_right_reveal: false,
+            focus_tabs_reveal: false,
+            focus_status_reveal: false,
             sidebar_resizing: false,
+            // A sidebar that is already open at launch must not slide in on
+            // top of the window fade: only a toggle animates.
+            sidebar_slide: if has_workspace { 1.0 } else { 0.0 },
+            bottom_slide: 0.0,
+            bottom_height_applied: 0.0,
+            frame_times: [1.0 / 60.0; 15],
+            frame_time_at: 0,
             sidebar_visible_width: 236.0,
             show_panel: false,
             show_preview: first_run && has_workspace,
@@ -785,6 +827,7 @@ impl KodemoApp {
             color_pick_fading: false,
             ai_review: Vec::new(),
             ai_underlines: Vec::new(),
+            ai_review_edits: Vec::new(),
             ghost_shown_at: None,
             ghost_attempts: 0,
             review_marked: false,
@@ -826,10 +869,13 @@ impl KodemoApp {
             tab_wheel_last_switch: 0.0,
             software,
             logo,
-            applied_font_size: settings.font_size,
+            applied_font_size: settings.ui_font_size(),
+            applied_accessibility: settings.accessibility,
             applied_font_family: settings.font_family.clone(),
             applied_editor_font_family: settings.editor_font_family.clone(),
             applied_custom_font: settings.custom_font_path.clone(),
+            wallpaper,
+            wallpaper_applied,
             window_title: String::new(),
             settings_dirty: false,
             last_settings_save: Instant::now(),
@@ -983,7 +1029,7 @@ impl KodemoApp {
     /// frame they were dismissed; keeping the modal alive while the value
     /// falls to zero gives them the same fade-out the side panels have.
     fn popup_alpha(&self, ctx: &egui::Context, id: Id, open: bool) -> f32 {
-        let time = if self.settings.animations {
+        let time = if self.settings.animations_enabled() {
             0.13
         } else {
             0.0
@@ -1049,15 +1095,18 @@ impl KodemoApp {
     }
 
     fn apply_theme(&mut self, ctx: &egui::Context) {
-        if (self.settings.font_size - self.applied_font_size).abs() > 0.01
+        let ui_font_size = self.settings.ui_font_size();
+        let editor_font_size = self.settings.effective_editor_font_size();
+        if (ui_font_size - self.applied_font_size).abs() > 0.01
+            || self.settings.accessibility != self.applied_accessibility
             || self.settings.font_family != self.applied_font_family
             || self.settings.editor_font_family != self.applied_editor_font_family
             || self.settings.custom_font_path != self.applied_custom_font
         {
             theme::install_fonts_with_options(
                 ctx,
-                self.settings.font_size,
-                self.settings.editor_font_size,
+                ui_font_size,
+                editor_font_size,
                 &self.settings.font_family,
                 &self.settings.editor_font_family,
                 self.settings
@@ -1065,12 +1114,13 @@ impl KodemoApp {
                     .as_deref()
                     .map(std::path::Path::new),
             );
-            self.applied_font_size = self.settings.font_size;
+            self.applied_font_size = ui_font_size;
+            self.applied_accessibility = self.settings.accessibility;
             self.applied_font_family = self.settings.font_family.clone();
             self.applied_editor_font_family = self.settings.editor_font_family.clone();
             self.applied_custom_font = self.settings.custom_font_path.clone();
         }
-        self.palette = theme::resolve(&self.settings);
+        self.palette = resolve_palette(&self.settings);
         theme::apply_style(ctx, &self.settings, &self.palette);
         if self.php.is_running() {
             self.php_webview.reload();
@@ -1109,6 +1159,11 @@ impl KodemoApp {
         }
         if !self.settings.energy_saver {
             self.ai.restart(&self.settings);
+        }
+        // Accessibility mode always wins: high contrast and no animations.
+        if self.settings.accessibility {
+            self.settings.theme = "High Contrast".to_owned();
+            self.settings.animations = false;
         }
         self.apply_theme(ctx);
         ctx.request_repaint();
@@ -1659,6 +1714,7 @@ impl KodemoApp {
         // Text changed under the caret, so a whole-file review is out of date.
         self.ai.cancel_review();
         self.review_marked = false;
+        self.ai_review_edits.clear();
         self.ai_due = None;
         self.ghost_shown_at = None;
         self.ghost_controls_rect = None;
@@ -1690,22 +1746,32 @@ impl KodemoApp {
         }
         // A whole-file review paints the lines it wants to change in red, so
         // the wrong line and the green correction can be compared at a glance.
+        // The local pass shows up in the first frame and the model pass can
+        // add rows later, so the marks are rebuilt whenever the edit list
+        // changes instead of once per review.
         let review_edits = self
             .ai
             .file_review
             .as_ref()
             .map(|review| review.edits.clone());
-        if let Some(edits) = review_edits {
-            if !self.review_marked {
-                self.review_marked = true;
-                self.ai_underlines = self
-                    .active_doc()
-                    .map(|doc| review_underlines(&doc.text, &edits))
-                    .unwrap_or_default();
+        match review_edits {
+            Some(edits) => {
+                if !self.review_marked || edits != self.ai_review_edits {
+                    self.review_marked = true;
+                    self.ai_underlines = self
+                        .active_doc()
+                        .map(|doc| review_underlines(&doc.text, &edits))
+                        .unwrap_or_default();
+                    self.ai_review_edits = edits;
+                }
             }
-        } else if self.review_marked {
-            self.review_marked = false;
-            self.ai_underlines.clear();
+            None => {
+                if self.review_marked {
+                    self.review_marked = false;
+                    self.ai_underlines.clear();
+                }
+                self.ai_review_edits.clear();
+            }
         }
         if !had_suggestion && self.ai.suggestion.is_some() {
             self.ghost_shown_at = Some(Instant::now());
@@ -1849,6 +1915,9 @@ impl KodemoApp {
                         .active_doc()
                         .map(|doc| line_issues(&doc.text, &self.ai_review))
                         .unwrap_or_default();
+                    // The Problems panel review is prose, not line edits, so
+                    // the editor shows only its red underlines.
+                    self.ai_review_edits.clear();
                 }
                 Err(err) => {
                     self.ai_review = vec![err];
@@ -2308,24 +2377,23 @@ impl KodemoApp {
                 } else {
                     ""
                 };
-                self.confirm = Some(ConfirmDialog {
-                    kind: ConfirmKind::Delete(paths.clone()),
-                    message: format!("{}{}\n\n{}",
-                        t(self.lang(),
-                            "These items and all contents of selected folders will be permanently deleted:",
-                            "Estes itens e todo o conteúdo das pastas selecionadas serão excluídos permanentemente:"),
-                        warning,
-                        paths.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join("\n")),
-            ExplorerAction::Delete(path) => {
                 self.set_confirm(ConfirmDialog {
-                    kind: ConfirmKind::Delete(path.clone()),
+                    kind: ConfirmKind::Delete(paths.clone()),
                     message: format!(
-                        "{} “{}”?",
-                        t(self.lang(), "Delete", "Excluir"),
-                        path.file_name().and_then(|n| n.to_str()).unwrap_or("")
+                        "{}{}\n\n{}",
+                        t(
+                            self.lang(),
+                            "These items and all contents of selected folders will be permanently deleted:",
+                            "Estes itens e todo o conteúdo das pastas selecionadas serão excluídos permanentemente:"
+                        ),
+                        warning,
+                        paths
+                            .iter()
+                            .map(|path| path.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join("\n")
                     ),
                 });
-                self.show_panel = true;
             }
             ExplorerAction::CopyPath(path) => {
                 self.pending_command = Some(Command::CopyPath);
@@ -2691,7 +2759,10 @@ impl KodemoApp {
                     just_opened: true,
                 });
             }
-            Command::ToggleSidebar => self.show_sidebar = !self.show_sidebar,
+            Command::ToggleSidebar => {
+                crate::sound::slide();
+                self.show_sidebar = !self.show_sidebar;
+            }
             Command::TogglePanel => self.show_panel = !self.show_panel,
             Command::TogglePreview => {
                 self.show_preview = !self.show_preview;
@@ -2965,7 +3036,7 @@ impl KodemoApp {
                 // instead of waiting for the next idle wake-up (up to a second
                 // later), by which time a short panel animation would already
                 // be over and the panel would appear to pop open.
-                ctx.request_repaint_after(Duration::from_millis(16));
+                ctx.request_repaint();
                 did = true;
             }
             if !did {
@@ -3088,6 +3159,9 @@ impl KodemoApp {
         let title = match kind {
             ImportKind::Theme => t(self.lang(), "Import color theme", "Importar tema de cores"),
             ImportKind::Font => t(self.lang(), "Import font", "Importar fonte"),
+            ImportKind::Wallpaper => {
+                t(self.lang(), "Choose wallpaper image", "Escolher imagem de papel de parede")
+            }
         };
         if !self.import_picker.open(
             crate::native_picker::NativePickMode::OpenFile,
@@ -3126,7 +3200,7 @@ impl KodemoApp {
                         self.settings.custom_theme = Some(theme);
                         self.settings.theme = "Custom".to_owned();
                         self.settings_dirty = true;
-                        self.palette = theme::resolve(&self.settings);
+                        self.palette = resolve_palette(&self.settings);
                         theme::apply_style(ctx, &self.settings, &self.palette);
                         self.set_status(
                             t(self.lang(), "Custom theme imported.", "Tema personalizado importado."),
@@ -3172,6 +3246,66 @@ impl KodemoApp {
                 self.settings_dirty = true;
                 self.set_status(
                     t(self.lang(), "Custom font imported.", "Fonte personalizada importada."),
+                    StatusKind::Success,
+                );
+            }
+            ImportKind::Wallpaper => {
+                let extension = path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if !matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif") {
+                    crate::sound::play(crate::sound::Sound::Error);
+                    self.set_status(
+                        t(
+                            self.lang(),
+                            "Choose a PNG, JPEG, WebP, BMP or GIF image.",
+                            "Escolha uma imagem PNG, JPEG, WebP, BMP ou GIF.",
+                        ),
+                        StatusKind::Error,
+                    );
+                    return;
+                }
+                let dir = Settings::config_dir().join("wallpapers");
+                let name = path
+                    .file_name()
+                    .unwrap_or_else(|| std::ffi::OsStr::new("wallpaper"));
+                let target = dir.join(name);
+                if let Err(err) = std::fs::create_dir_all(&dir)
+                    .and_then(|_| std::fs::copy(&path, &target))
+                {
+                    crate::sound::play(crate::sound::Sound::Error);
+                    self.set_status(format!("Wallpaper: {err}"), StatusKind::Error);
+                    return;
+                }
+                let Some(loaded) = crate::wallpaper::Wallpaper::load(ctx, &target) else {
+                    crate::sound::play(crate::sound::Sound::Error);
+                    self.set_status(
+                        t(
+                            self.lang(),
+                            "That image could not be read.",
+                            "Não foi possível ler essa imagem.",
+                        ),
+                        StatusKind::Error,
+                    );
+                    return;
+                };
+                let target_text = target.to_string_lossy().to_string();
+                self.settings.editor_wallpaper = Some(target_text.clone());
+                self.wallpaper_applied = Some(target_text);
+                self.wallpaper = Some(loaded);
+                self.settings_dirty = true;
+                if self.settings.theme == "Wallpaper" {
+                    self.apply_theme(ctx);
+                }
+                ctx.request_repaint();
+                self.set_status(
+                    t(
+                        self.lang(),
+                        "Wallpaper imported. Lower the transparency to see it.",
+                        "Papel de parede importado. Diminua a transparência para vê-lo.",
+                    ),
                     StatusKind::Success,
                 );
             }
@@ -3379,12 +3513,58 @@ impl Drop for KodemoApp {
     }
 }
 
+/// Duration of a panel slide, in seconds. Both panels use it, so the sidebar
+/// and the terminal feel like one material.
+const SLIDE_SECONDS: f32 = 0.22;
+
+/// Move a slide `progress` toward `target` by one frame.
+fn advance_slide(progress: &mut f32, target: f32, step: f32) -> f32 {
+    if *progress < target {
+        *progress = (*progress + step).min(target);
+    } else if *progress > target {
+        *progress = (*progress - step).max(target);
+    }
+    *progress
+}
+
+/// Ease a linear slide progress. Opening and closing share the same feel: fast
+/// at the start, slow at the end, so a panel never snaps into place.
+fn slide_ease(progress: f32, open: bool) -> f32 {
+    let eased = egui::emath::easing::cubic_out(progress.clamp(0.0, 1.0));
+    if open {
+        eased
+    } else {
+        1.0 - egui::emath::easing::cubic_out(1.0 - progress.clamp(0.0, 1.0))
+    }
+}
+
+/// Theme colors with the background alpha from the transparency settings.
+fn resolve_palette(settings: &Settings) -> ThemePalette {
+    let palette = if settings.accessibility {
+        theme::builtin("High Contrast").unwrap_or_else(|| theme::resolve(settings))
+    } else {
+        theme::resolve(settings)
+    };
+    palette.with_background_alpha(settings.ui_opacity, settings.editor_opacity)
+}
+
+/// Fit `aspect` (width / height) inside `bounds` like CSS `object-fit: cover`.
 impl eframe::App for KodemoApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        self.palette.bg.to_normalized_gamma_f32()
+        // The window itself is opaque; the alpha of `palette.bg` only lets the
+        // wallpaper show through inside the app.
+        theme::resolve(&self.settings).bg.to_normalized_gamma_f32()
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // Panel slides advance one display frame at a time, so the step has to
+        // know the display's frame period. Frames longer than 50 ms are idle
+        // wake-ups, not the display rate, and must not stretch the step.
+        let raw_dt = ctx.input(|i| i.stable_dt);
+        if raw_dt > 0.0 && raw_dt < 0.05 {
+            self.frame_times[self.frame_time_at] = raw_dt;
+            self.frame_time_at = (self.frame_time_at + 1) % self.frame_times.len();
+        }
         let first_frame_at = *self.first_frame_at.get_or_insert_with(Instant::now);
         if let Some(start) = self.closing_since {
             if start.elapsed() >= Duration::from_millis(180) {
@@ -3392,7 +3572,7 @@ impl eframe::App for KodemoApp {
                 let _ = self.settings.save();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             } else {
-                ctx.request_repaint_after(Duration::from_millis(16));
+                ctx.request_repaint();
             }
         }
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
@@ -3447,29 +3627,38 @@ impl eframe::App for KodemoApp {
         self.handle_shortcuts(ctx);
         self.window_resize_band(ctx);
 
+        self.update_focus_reveals(ctx);
+        let focus_mode = self.settings.focus_mode;
+        // Painted first: panel fills share the background layer, so the
+        // wallpaper must go in before them to sit behind the translucent UI.
+        self.paint_wallpaper(ctx);
         self.show_menubar(ctx);
-        self.show_statusbar(ctx);
-        if self.show_panel || self.settings.animations {
+        if !focus_mode || self.focus_status_reveal {
+            self.show_statusbar(ctx);
+        }
+        if self.show_panel || self.settings.animations_enabled() {
             self.show_bottom_panel(ctx);
         }
         let activity_color = self.palette.activity;
-        SidePanel::left("kodemo-activity-bar")
-            .exact_width(46.0)
-            .resizable(false)
-            .frame(Frame::NONE.fill(activity_color))
-            .show(ctx, |ui| self.show_activity_bar(ui));
-        if self.show_sidebar || self.settings.animations {
+        if !focus_mode || self.focus_left_reveal {
+            SidePanel::left("kodemo-activity-bar")
+                .exact_width(46.0)
+                .resizable(false)
+                .frame(Frame::NONE.fill(activity_color))
+                .show(ctx, |ui| self.show_activity_bar(ui));
+        }
+        if self.show_sidebar || self.settings.animations_enabled() {
             self.show_sidebar(ctx);
         }
 
         // Keep the previous frame's rect until show_preview_panel replaces it,
         // so the viewport size label and the WebKit child agree during the
         // closing animation instead of briefly reading a stale None.
-        if self.show_preview || self.settings.animations {
+        if self.show_preview || self.settings.animations_enabled() {
             self.show_preview_panel(ctx);
         }
         self.php.poll();
-        if self.show_php_admin || self.settings.animations {
+        if self.show_php_admin || self.settings.animations_enabled() {
             self.show_php_panel(ctx);
         } else {
             self.pending_php_rect = None;
@@ -3506,6 +3695,9 @@ impl eframe::App for KodemoApp {
             self.settings.hover_audio,
             self.lang(),
             &self.palette,
+            &mut self.wallpaper,
+            self.settings.ui_blur,
+            self.settings.ui_opacity,
         );
         self.show_file_review(ctx);
         // About is a full-screen modal and must paint after every other
@@ -3516,12 +3708,14 @@ impl eframe::App for KodemoApp {
 
         let overlay = self.overlay_open(ctx);
         let preview_url = self.preview_url.clone();
+        let preview_open = self.focus_preview_open();
+        let php_open = self.focus_php_open();
         // Native WebKit child windows sit above egui's close-fade layer, so
         // hide them for the 180 ms fade rather than leaving a bright rectangle
         // floating over a darkening window.
-        let visible = self.show_preview && !overlay && self.closing_since.is_none();
+        let visible = preview_open && !overlay && self.closing_since.is_none();
         let pixels_per_point = ctx.pixels_per_point();
-        if self.show_preview {
+        if preview_open {
             self.preview.update(
                 frame,
                 self.pending_preview_rect,
@@ -3551,9 +3745,9 @@ impl eframe::App for KodemoApp {
         } else {
             self.preview.update(frame, None, false, "", pixels_per_point, self.software);
         }
-        if self.show_php_admin {
+        if php_open {
             let php_url = self.php_preview_url();
-            let visible = self.show_php_admin
+            let visible = php_open
                 && !overlay
                 && self.closing_since.is_none()
                 && !php_url.is_empty();
@@ -3626,7 +3820,7 @@ impl eframe::App for KodemoApp {
                 0.0,
                 Color32::from_black_alpha((t * 255.0) as u8),
             );
-            ctx.request_repaint_after(Duration::from_millis(16));
+            ctx.request_repaint();
         } else {
             // Symmetric opening fade, measured from the first painted frame so
             // the window actually appears instead of snapping into place after
@@ -3642,7 +3836,7 @@ impl eframe::App for KodemoApp {
                     0.0,
                     Color32::from_black_alpha(((1.0 - t) * 255.0) as u8),
                 );
-                ctx.request_repaint_after(Duration::from_millis(16));
+                ctx.request_repaint();
             }
         }
     }
@@ -3794,8 +3988,9 @@ impl KodemoApp {
         // The whole menu bar collapses into one button on narrow windows;
         // keeping it inline made the last menus paint under the right-hand
         // controls at the minimum window width.
-        let top_menus = |ui: &mut Ui, command: &mut Option<Command>| {
-                    ui.menu_button(t(lang, "File", "Arquivo"), |ui| {
+        let mut menu_area_ids: Vec<Id> = Vec::new();
+        let top_menus = |ui: &mut Ui, command: &mut Option<Command>, menu_area_ids: &mut Vec<Id>| {
+                    let menu = ui.menu_button(t(lang, "File", "Arquivo"), |ui| {
                         ui.set_min_width(240.0);
                         menu_item(ui, t(lang, "New File…", "Novo arquivo…"), "Ctrl+N", Command::NewFile, command);
                         menu_item(ui, t(lang, "Open File…", "Abrir arquivo…"), "Ctrl+O", Command::OpenFile, command);
@@ -3856,8 +4051,13 @@ impl KodemoApp {
                         menu_item(ui, t(lang, "Settings…", "Configurações…"), "Ctrl+,", Command::OpenSettings, command);
                         menu_item(ui, t(lang, "Exit", "Sair"), "", Command::Exit, command);
                     });
+                    if menu.inner.is_some() {
+                        // Only a menu that is open in this frame has a rect:
+                        // an old one would blur the editor after it closed.
+                        menu_area_ids.push(menu.response.id.with("__menu"));
+                    }
 
-                    ui.menu_button(t(lang, "Edit", "Editar"), |ui| {
+                    let menu = ui.menu_button(t(lang, "Edit", "Editar"), |ui| {
                         ui.set_min_width(240.0);
                         menu_item(ui, t(lang, "Command Palette…", "Paleta de comandos…"), "Ctrl+Shift+P", Command::CommandPalette, command);
                         menu_item(ui, t(lang, "Quick Open…", "Abrir rápido…"), "Ctrl+P", Command::QuickOpen, command);
@@ -3869,8 +4069,13 @@ impl KodemoApp {
                         menu_item(ui, t(lang, "CSS Design Tools…", "Ferramentas de design CSS…"), "Ctrl+Shift+D", Command::DesignTools, command);
                         menu_item(ui, t(lang, "Copy Path", "Copiar caminho"), "", Command::CopyPath, command);
                     });
+                    if menu.inner.is_some() {
+                        // Only a menu that is open in this frame has a rect:
+                        // an old one would blur the editor after it closed.
+                        menu_area_ids.push(menu.response.id.with("__menu"));
+                    }
 
-                    ui.menu_button(t(lang, "View", "Exibir"), |ui| {
+                    let menu = ui.menu_button(t(lang, "View", "Exibir"), |ui| {
                         ui.set_min_width(240.0);
                         menu_toggle(ui, t(lang, "Sidebar", "Barra lateral"), sidebar_active, "Ctrl+B", Command::ToggleSidebar, command);
                         menu_toggle(ui, t(lang, "Panel", "Painel"), panel_active, "Ctrl+J", Command::TogglePanel, command);
@@ -3906,6 +4111,11 @@ impl KodemoApp {
                         menu_item(ui, t(lang, "Reset Zoom", "Redefinir zoom"), "Ctrl+0", Command::ZoomReset, command);
                         menu_item(ui, t(lang, "Full Screen", "Tela cheia"), "F11", Command::ToggleFullscreen, command);
                     });
+                    if menu.inner.is_some() {
+                        // Only a menu that is open in this frame has a rect:
+                        // an old one would blur the editor after it closed.
+                        menu_area_ids.push(menu.response.id.with("__menu"));
+                    }
 
                     for plugin in &plugins {
                         if let Some(title) = &plugin.manifest.menu_title {
@@ -3945,7 +4155,7 @@ impl KodemoApp {
                         }
                     }
 
-                    ui.menu_button(t(lang, "Run", "Executar"), |ui| {
+                    let menu = ui.menu_button(t(lang, "Run", "Executar"), |ui| {
                         ui.set_min_width(240.0);
                         menu_item(ui, t(lang, "Run Project", "Executar projeto"), "Ctrl+F5", Command::RunProject, command);
                         menu_item(ui, t(lang, "Compile Project", "Compilar projeto"), "Ctrl+Shift+B", Command::CompileProject, command);
@@ -3961,20 +4171,35 @@ impl KodemoApp {
                         menu_item(ui, t(lang, "Toggle AI", "Alternar IA"), "", Command::ToggleAi, command);
                         menu_item(ui, t(lang, "Restart AI Server", "Reiniciar servidor de IA"), "", Command::RestartAi, command);
                     });
+                    if menu.inner.is_some() {
+                        // Only a menu that is open in this frame has a rect:
+                        // an old one would blur the editor after it closed.
+                        menu_area_ids.push(menu.response.id.with("__menu"));
+                    }
 
-                    ui.menu_button(t(lang, "Terminal", "Terminal"), |ui| {
+                    let menu = ui.menu_button(t(lang, "Terminal", "Terminal"), |ui| {
                         ui.set_min_width(240.0);
                         menu_item(ui, t(lang, "Toggle Terminal", "Alternar terminal"), "Ctrl+`", Command::ToggleTerminal, command);
                         menu_item(ui, t(lang, "New Terminal", "Novo terminal"), "Ctrl+Shift+`", Command::NewTerminal, command);
                         menu_item(ui, t(lang, "Clear", "Limpar"), "", Command::ClearTerminal, command);
                     });
+                    if menu.inner.is_some() {
+                        // Only a menu that is open in this frame has a rect:
+                        // an old one would blur the editor after it closed.
+                        menu_area_ids.push(menu.response.id.with("__menu"));
+                    }
 
-                    ui.menu_button(t(lang, "Help", "Ajuda"), |ui| {
+                    let menu = ui.menu_button(t(lang, "Help", "Ajuda"), |ui| {
                         ui.set_min_width(240.0);
                         menu_item(ui, t(lang, "Welcome", "Boas-vindas"), "", Command::OpenAbout, command);
                         menu_item(ui, t(lang, "Keyboard Shortcuts", "Atalhos de teclado"), "", Command::OpenHelp, command);
                         menu_item(ui, t(lang, "About Kodemo", "Sobre o Kodemo"), "", Command::OpenAbout, command);
                     });
+                    if menu.inner.is_some() {
+                        // Only a menu that is open in this frame has a rect:
+                        // an old one would blur the editor after it closed.
+                        menu_area_ids.push(menu.response.id.with("__menu"));
+                    }
         };
 
         TopBottomPanel::top("kodemo-menubar")
@@ -3988,9 +4213,10 @@ impl KodemoApp {
                 ui.visuals_mut().widgets.active.weak_bg_fill = palette.panel_alt;
                 ui.visuals_mut().widgets.active.bg_fill = palette.panel_alt;
                 ui.horizontal_centered(|ui| {
-                    // 10 px gutter on the left; the divider below is painted
-                    // the same distance past the label so both sides match.
-                    ui.add_space(10.0);
+                    // The gutter shrinks by the brand pill's own padding so the
+                    // logo still starts 10 px from the window edge while the
+                    // highlight around it keeps a visible left side.
+                    ui.add_space(3.0);
                     // The brand block is measured instead of hard-coded: the
                     // old 77 px box was narrower than the logo plus "Kodemo"
                     // at this display size, so the label ran into the divider
@@ -4005,19 +4231,27 @@ impl KodemoApp {
                             .size()
                             .x
                     };
-                    // No horizontal margin around the mark and the label: the
-                    // group sits flush inside the bar's own gutter.
-                    let logo_size = 18.0;
-                    let left_pad = 0.0;
+                    // The highlight is a pill around the mark and the label,
+                    // not a box that stops at their pixels: without a little
+                    // padding on both sides the rounded corners cut into the
+                    // logo and the last letter, which read as the sides of the
+                    // hover being ignored. The padding also keeps the two ends
+                    // of the pill symmetrical.
+                    // Same 20 px box as the activity bar icons below, and
+                    // 3 px gutter + 10 px pad puts the mark's centre at x = 23,
+                    // the centre of the 46 px rail, so the brand icon sits in
+                    // the same column as the sidebar icons.
+                    let logo_size = 20.0;
+                    let left_pad = 10.0;
                     let logo_gap = 6.0;
-                    let right_pad = 0.0;
+                    let right_pad = 7.0;
                     let brand_width = if mini {
-                        logo_size
+                        left_pad + logo_size + right_pad + 2.0
                     } else {
                         left_pad + logo_size + logo_gap + label_width + right_pad
                     };
                     let (brand_rect, brand) = ui.allocate_exact_size(
-                        Vec2::new(brand_width, 26.0),
+                        Vec2::new(brand_width, 27.0),
                         Sense::click_and_drag(),
                     );
                     if brand.drag_started() {
@@ -4029,6 +4263,78 @@ impl KodemoApp {
                             .input(|i| i.viewport().maximized.unwrap_or(false));
                         ui.ctx()
                             .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                    }
+                    // A click on the mark or the label opens the window menu.
+                    // A drag still moves the window, because a drag never
+                    // counts as a click, so the two gestures do not fight.
+                    let brand_menu_id = Id::new("kodemo-brand-menu");
+                    if brand.clicked() {
+                        ui.memory_mut(|memory| memory.toggle_popup(brand_menu_id));
+                    }
+                    let brand_menu = egui::popup::popup_below_widget(
+                        ui,
+                        brand_menu_id,
+                        &brand,
+                        egui::popup::PopupCloseBehavior::CloseOnClickOutside,
+                        |ui| {
+                            ui.set_min_width(190.0);
+                            if ui.button(t(lang, "Settings", "Configurações")).clicked() {
+                                crate::sound::click();
+                                command = Some(Command::OpenSettings);
+                                ui.memory_mut(|memory| memory.close_popup());
+                            }
+                            if ui.button(t(lang, "About Kodemo", "Sobre o Kodemo")).clicked() {
+                                crate::sound::click();
+                                command = Some(Command::OpenAbout);
+                                ui.memory_mut(|memory| memory.close_popup());
+                            }
+                            ui.separator();
+                            let maximized = ui
+                                .ctx()
+                                .input(|i| i.viewport().maximized.unwrap_or(false));
+                            let maximize_label = if maximized {
+                                t(lang, "Restore", "Restaurar")
+                            } else {
+                                t(lang, "Maximize", "Maximizar")
+                            };
+                            if ui.button(maximize_label).clicked() {
+                                crate::sound::click();
+                                ui.ctx().send_viewport_cmd(
+                                    egui::ViewportCommand::Maximized(!maximized),
+                                );
+                                ui.memory_mut(|memory| memory.close_popup());
+                            }
+                            if ui.button(t(lang, "Minimize", "Minimizar")).clicked() {
+                                crate::sound::click();
+                                ui.ctx()
+                                    .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                                ui.memory_mut(|memory| memory.close_popup());
+                            }
+                            ui.separator();
+                            if ui
+                                .button(t(lang, "Close Kodemo", "Fechar Kodemo"))
+                                .clicked()
+                            {
+                                crate::sound::click();
+                                command = Some(Command::Exit);
+                                ui.memory_mut(|memory| memory.close_popup());
+                            }
+                        },
+                    );
+                    // Only while the menu is open this frame: its stored rect
+                    // stays in memory after it closes, and blurring that rect
+                    // would leave a hole over the editor.
+                    if brand_menu.is_some() {
+                        if let Some(rect) = ctx.memory(|m| m.area_rect(brand_menu_id)) {
+                            crate::wallpaper::paint_popup_blur(
+                                ctx,
+                                &mut self.wallpaper,
+                                self.settings.ui_blur,
+                                self.settings.ui_opacity,
+                                rect,
+                                self.settings.ui_roundness as f32,
+                            );
+                        }
                     }
                     if brand.hovered() {
                         ui.painter()
@@ -4066,7 +4372,9 @@ impl KodemoApp {
                     // margin several times wider than the left one.
                     let item_gap = ui.spacing().item_spacing.x;
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    let divider_x = brand_rect.right() + 10.0;
+                    // Two pixels past the pill's own padding keeps the divider
+                    // the same distance from the label as before.
+                    let divider_x = brand_rect.right() + 3.0;
                     ui.add_space((divider_x - ui.cursor().min.x).max(0.0));
                     ui.painter().vline(
                         divider_x.round() + 0.5,
@@ -4077,14 +4385,33 @@ impl KodemoApp {
                     ui.spacing_mut().item_spacing.x = item_gap;
 
                     if mini {
-                        ui.menu_button("☰", |ui| {
-                            top_menus(ui, &mut command);
+                        let menu = ui.menu_button("☰", |ui| {
+                            top_menus(ui, &mut command, &mut menu_area_ids);
                         });
-                    } else {
-                        top_menus(ui, &mut command);
+                        if menu.inner.is_some() {
+                        // Only a menu that is open in this frame has a rect:
+                        // an old one would blur the editor after it closed.
+                        menu_area_ids.push(menu.response.id.with("__menu"));
                     }
-
-
+                    } else {
+                        top_menus(ui, &mut command, &mut menu_area_ids);
+                    }
+                    // egui menus are drawn in the foreground layer, like the
+                    // dialogs. The menu area keeps its rectangle in the
+                    // memory, so the blurred wallpaper can go under it and the
+                    // blur and transparency settings reach dropdowns too.
+                    for area_id in &menu_area_ids {
+                        if let Some(rect) = ctx.memory(|m| m.area_rect(*area_id)) {
+                            crate::wallpaper::paint_popup_blur(
+                                ctx,
+                                &mut self.wallpaper,
+                                self.settings.ui_blur,
+                                self.settings.ui_opacity,
+                                rect,
+                                self.settings.ui_roundness as f32,
+                            );
+                        }
+                    }
                     ui.add_space(8.0);
                     // Keep the CPU/RAM readout visible on laptop widths; the
                     // flexible search field gives up space first.
@@ -4306,8 +4633,8 @@ impl KodemoApp {
                             );
                             stats.on_hover_text(t(
                                 lang,
-                                "CPU and memory used by Kodemo, its webview and Qwen (summed from /proc)",
-                                "CPU e memória usados pelo Kodemo, seu webview e o Qwen (somados de /proc)",
+                                "CPU and memory used by all Kodemo processes and their subprocesses (summed from /proc)",
+                                "CPU e memória usados por todos os processos do Kodemo e seus subprocessos (somados de /proc)",
                             ));
                         }
                     });
@@ -4324,6 +4651,7 @@ impl KodemoApp {
             self.open_quick(true);
         }
         if toggle_sidebar {
+            crate::sound::slide();
             self.show_sidebar = !self.show_sidebar;
         }
         if toggle_panel {
@@ -4335,6 +4663,47 @@ impl KodemoApp {
         if let Some(command) = command {
             self.pending_command = Some(command);
         }
+    }
+
+    /// Focus Mode: decide which auto-hidden pieces show this frame. A piece
+    /// appears when the pointer reaches the screen edge that owns it and
+    /// stays while the pointer is inside its shown area, so it never flickers
+    /// while the user moves across it.
+    fn update_focus_reveals(&mut self, ctx: &egui::Context) {
+        if !self.settings.focus_mode {
+            self.focus_left_reveal = true;
+            self.focus_right_reveal = true;
+            self.focus_tabs_reveal = true;
+            self.focus_status_reveal = true;
+            return;
+        }
+        let pointer = ctx.input(|i| i.pointer.interact_pos());
+        let screen = ctx.screen_rect();
+        let Some(p) = pointer else {
+            self.focus_left_reveal = false;
+            self.focus_right_reveal = false;
+            self.focus_status_reveal = false;
+            return;
+        };
+        let left_zone = 46.0
+            + self
+                .sidebar_target_width()
+                .min((screen.width() - 160.0).max(150.0));
+        self.focus_left_reveal =
+            p.x <= 6.0 || (self.focus_left_reveal && p.x <= left_zone);
+        let right_width = self.preview_width.max(self.php_width).clamp(280.0, 980.0);
+        self.focus_right_reveal = p.x >= screen.right() - 6.0
+            || (self.focus_right_reveal && p.x >= screen.right() - right_width);
+        self.focus_status_reveal = p.y >= screen.bottom() - 6.0
+            || (self.focus_status_reveal && p.y >= screen.bottom() - 23.0);
+    }
+
+    fn focus_preview_open(&self) -> bool {
+        self.show_preview && (!self.settings.focus_mode || self.focus_right_reveal)
+    }
+
+    fn focus_php_open(&self) -> bool {
+        self.show_php_admin && (!self.settings.focus_mode || self.focus_right_reveal)
     }
 
     fn show_statusbar(&mut self, ctx: &egui::Context) {
@@ -4495,6 +4864,7 @@ impl KodemoApp {
         )
         .clicked()
         {
+            crate::sound::click();
             self.pending_command = Some(Command::OpenSettings);
         }
         if activity_button(
@@ -4506,9 +4876,11 @@ impl KodemoApp {
         )
         .clicked()
         {
+            crate::sound::click();
             self.about_open = true;
         }
         if let Some(activity) = selected {
+            crate::sound::slide();
             if self.activity == activity && self.show_sidebar {
                 self.show_sidebar = false;
             } else {
@@ -4522,6 +4894,31 @@ impl KodemoApp {
                 }
             }
         }
+    }
+
+    /// One frame of a panel slide, as a fraction of the whole travel.
+    ///
+    /// The step follows the smoothed frame time, not the raw one, so the edge
+    /// moves the same distance on every frame: a late frame does not make the
+    /// panel jump and an early one does not make it crawl. On a 60 Hz screen
+    /// the travel takes about 13 frames, on 120 Hz about 26 frames of half the
+    /// size, so the slide always matches the display.
+    fn slide_step(&self) -> f32 {
+        if !self.settings.animations_enabled() {
+            return 1.0;
+        }
+        (self.frame_period() / SLIDE_SECONDS).clamp(0.0, 1.0)
+    }
+
+    /// The display's frame period: the median of the recent frame times.
+    ///
+    /// A mean would follow the outliers (a busy frame, a compositor catch-up)
+    /// and make the slide speed up and slow down. The median ignores them and
+    /// still follows a 60, 120 or 144 Hz screen.
+    fn frame_period(&self) -> f32 {
+        let mut times = self.frame_times;
+        times.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        times[times.len() / 2]
     }
 
     /// Sidebar width for the current activity. The AI assistant is allowed to
@@ -4544,26 +4941,24 @@ impl KodemoApp {
 
     fn show_sidebar(&mut self, ctx: &egui::Context) {
         let palette = self.palette.clone();
-        let animation_time = if self.settings.animations { 0.18 } else { 0.0 };
-        let t = if animation_time > 0.0 {
-            ctx.animate_bool_with_time_and_easing(
-                Id::new("kodemo-sidebar-slide"),
-                self.show_sidebar,
-                animation_time,
-                egui::emath::easing::cubic_out,
-            )
-        } else if self.show_sidebar {
-            1.0
-        } else {
-            0.0
-        };
+        let step = self.slide_step();
+        let open = self.show_sidebar
+            && (!self.settings.focus_mode || self.focus_left_reveal);
+        let target = if open { 1.0 } else { 0.0 };
+        let progress = advance_slide(&mut self.sidebar_slide, target, step);
+        let t = slide_ease(progress, open);
         if t <= 0.001 {
             return;
         }
-        let animating = t < 0.999;
+        let animating = progress != target;
+        if animating {
+            // One repaint per display frame keeps the slide on the screen's
+            // own refresh rate instead of egui's coarse 16 ms timer.
+            ctx.request_repaint();
+        }
         // An explicit edge handle is more reliable than relying on the
         // side-panel splitter, which can be overpainted by the content child.
-        if !animating && self.show_sidebar && !self.overlay_open(ctx) {
+        if !animating && open && !self.overlay_open(ctx) {
             let edge = 46.0 + self
                 .sidebar_target_width()
                 .min((ctx.screen_rect().width() - 160.0).max(150.0));
@@ -4762,40 +5157,47 @@ impl KodemoApp {
     fn show_search_panel(&mut self, ui: &mut Ui) {
         let palette = self.palette.clone();
         let lang = self.lang();
-        let pad = sidebar_pad(ui);
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.add_space(pad);
-            // A wrapping field instead of a single line: a long symbol or
-            // path stays visible and breaks mid-word, where the old field
-            // scrolled the beginning out of view.
-            let response = ui.add(
-                TextEdit::multiline(&mut self.search.query)
-                    .id_salt("kodemo-search-query")
-                    .hint_text(t(lang, "Search in files", "Pesquisar nos arquivos"))
-                    .font(FontId::proportional(12.5))
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(1)
-                    .margin(Margin::symmetric(7, 5)),
-            );
-            if self.search.focus {
-                response.request_focus();
-                self.search.focus = false;
+        let pad = sidebar_pad(ui).round() as i8;
+        let mut open = None;
+        // One symmetric gutter on both sides keeps the field, the filter
+        // row and the result rows the same distance from each edge.
+        Frame::NONE
+            .inner_margin(Margin {
+                left: pad,
+                right: pad,
+                top: 6,
+                bottom: 0,
+            })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+        // Added directly in the vertical flow (not inside a horizontal row)
+        // so it takes the full inner width and leaves the same gutter on
+        // both sides as the results below.
+        let response = ui.add(
+            TextEdit::multiline(&mut self.search.query)
+                .id_salt("kodemo-search-query")
+                .hint_text(t(lang, "Search in files", "Pesquisar nos arquivos"))
+                .font(FontId::proportional(12.5))
+                .desired_width(ui.available_width())
+                .desired_rows(1)
+                .margin(Margin::symmetric(7, 5)),
+        );
+        if self.search.focus {
+            response.request_focus();
+            self.search.focus = false;
+        }
+        if response.changed() {
+            // Keep it a single search term even though the widget wraps.
+            if self.search.query.contains('\n') {
+                self.search.query = self.search.query.replace('\n', " ");
             }
-            if response.changed() {
-                // Keep it a single search term even though the widget wraps.
-                if self.search.query.contains('\n') {
-                    self.search.query = self.search.query.replace('\n', " ");
-                }
-                self.search.last_started.clear();
-                self.search.rx = None;
-                self.search.searching = false;
-                self.start_search();
-            }
-        });
+            self.search.last_started.clear();
+            self.search.rx = None;
+            self.search.searching = false;
+            self.start_search();
+        }
         ui.add_space(3.0);
         ui.horizontal(|ui| {
-            ui.add_space(pad);
             if ui
                 .selectable_label(self.search.case_sensitive, RichText::new("Aa").size(10.5))
                 .on_hover_text(t(lang, "Match case", "Diferenciar maiúsculas"))
@@ -4839,7 +5241,6 @@ impl KodemoApp {
         let root = self.workspace();
         let hits = self.search.hits.clone();
         let lang = self.lang();
-        let mut open = None;
         ScrollArea::vertical()
             .id_salt("kodemo-search-results")
             .auto_shrink([false, false])
@@ -4882,7 +5283,6 @@ impl KodemoApp {
                             .unwrap_or_else(|| hit.path.display().to_string());
                         ui.add_space(5.0);
                         ui.horizontal(|ui| {
-                            ui.add_space(pad);
                             let name = hit
                                 .path
                                 .file_name()
@@ -4909,13 +5309,14 @@ impl KodemoApp {
                         &label,
                         "",
                         &palette,
-                        pad,
+                        0.0,
                     );
                     if response.clicked() {
                         open = Some((hit.path.clone(), hit.line));
                     }
                 }
                 ui.add_space(10.0);
+            });
             });
         if let Some((path, line)) = open {
             self.pending_open = Some((path, Some(line)));
@@ -5840,63 +6241,75 @@ impl KodemoApp {
     fn show_bottom_panel(&mut self, ctx: &egui::Context) {
         let palette = self.palette.clone();
         let lang = self.lang();
-        // Exactly the sidebar's motion: same duration, same cubic-out curve
-        // and no opacity fade, so both panels feel like one material.
-        let slide_time = if self.settings.animations { 0.18 } else { 0.0 };
-        let slide_t = if slide_time > 0.0 {
-            ctx.animate_bool_with_time_and_easing(
-                Id::new("kodemo-bottom-slide"),
-                self.show_panel,
-                slide_time,
-                egui::emath::easing::cubic_out,
-            )
-        } else if self.show_panel {
-            1.0
-        } else {
-            0.0
-        };
-        let animating = slide_t < 0.999;
-        // The first frame of a slide still reads the previous end value, so
-        // "animating" is false exactly when the motion starts. Without asking
-        // for a repaint while the slide is unsettled, the next frame only
-        // arrived on the next input or the one-second idle tick, by which time
-        // the 260 ms animation had already finished and the panel popped.
-        let settled = if self.show_panel {
-            slide_t >= 0.999
-        } else {
-            slide_t <= 0.001
-        };
-        if !settled {
-            ctx.request_repaint_after(Duration::from_millis(16));
+        // Exactly the sidebar's motion: same step, same cubic-out curve and no
+        // opacity fade, so both panels feel like one material. The only
+        // difference is the axis: this one travels upward from the bottom.
+        let step = self.slide_step();
+        let target = if self.show_panel { 1.0 } else { 0.0 };
+        let progress = advance_slide(&mut self.bottom_slide, target, step);
+        let slide_t = slide_ease(progress, self.show_panel);
+        let animating = progress != target;
+        if animating {
+            // One repaint per display frame keeps the slide on the screen's
+            // own refresh rate instead of egui's coarse 16 ms timer.
+            ctx.request_repaint();
         }
         if slide_t <= 0.001 {
             return;
         }
-        let full_height = self.settings.terminal_height.max(150.0);
+        // Resize limits for the panel: the setting and the drag use the same
+        // range, and the top leaves room for the editor in short windows.
+        const MIN_HEIGHT: f32 = 150.0;
+        const MAX_HEIGHT: f32 = 620.0;
+        let available_height = ctx.available_rect().height();
+        let max_height = MAX_HEIGHT.min((available_height - 130.0).max(MIN_HEIGHT));
+        let full_height = self.settings.terminal_height.clamp(MIN_HEIGHT, max_height);
         let panel_height = (full_height * slide_t).max(1.0);
+        let sliding = animating;
         let mut close = false;
-        let panel = TopBottomPanel::bottom(if animating {
-            Id::new("kodemo-bottom-anim")
-        } else {
-            Id::new("kodemo-bottom-panel")
-        })
+        // One panel id for the slide and for rest: the animated height is
+        // stored under this id, so the panel ends the slide at exactly the
+        // terminal's height and a later frame never falls back to an old one.
+        let panel_id = Id::new("kodemo-bottom-panel");
+        let panel = TopBottomPanel::bottom(panel_id)
             .resizable(!animating)
-            .exact_height(panel_height)
-            .min_height(1.0)
-            .max_height(460.0)
+            // The panel clamps its height to this range, and a stored height
+            // from a previous frame wins over the default. While sliding the
+            // range has to be the animated height itself, or the panel jumps
+            // to the terminal's full height on the first frame and the slide
+            // is never seen.
+            .min_height(if animating { panel_height } else { MIN_HEIGHT })
+            .max_height(if animating { panel_height } else { max_height })
+            .default_height(panel_height)
             .frame(Frame::NONE.fill(palette.panel))
             .show(ctx, |ui| {
-                // The panel grows upward from the bottom edge, and the body is
-                // laid out against the panel's *current* height every frame, so
-                // the terminal reflows and keeps its prompt at the bottom while
-                // opening and closing instead of sliding in from off-screen.
-                let body_rect = ui.max_rect();
-                ui.scope_builder(
+                // The panel grows upward from the bottom edge. While sliding,
+                // the body keeps its full settled height and is pinned to the
+                // bottom edge: the visible part is a clip of that fixed layout,
+                // so the terminal never reflows or rewraps mid-slide.
+                let visible_rect = ui.max_rect();
+                let body_rect = if sliding {
+                    egui::Rect::from_min_size(
+                        Pos2::new(visible_rect.left(), visible_rect.bottom() - full_height),
+                        Vec2::new(visible_rect.width(), full_height),
+                    )
+                } else {
+                    visible_rect
+                };
+                let clip = visible_rect;
+                // A plain child, not `scope_builder`: the scope reports the
+                // pinned body's full height back to the panel, and that made
+                // the panel (and the editor above it) take the settled size on
+                // the first frame of the slide.
+                let mut body = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(body_rect)
                         .layout(Layout::top_down(Align::Min)),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
+                );
+                body.set_clip_rect(clip);
+                let body_used = {
+                    let ui = &mut body;
+                    ui.spacing_mut().item_spacing.y = 2.0;
                 ui.horizontal(|ui| {
                     ui.add_space(7.0);
                     for (tab, label) in [
@@ -6084,12 +6497,17 @@ impl KodemoApp {
                 // from the space available: without this the two rounded
                 // differently and the panel crept smaller on every repaint
                 // (which a mouse hover over the editor triggered).
-                        let leftover = ui.available_height();
-                        if leftover > 0.0 {
-                            ui.add_space(leftover);
-                        }
-                    },
-                );
+                    let leftover = ui.available_height();
+                    if leftover > 0.0 {
+                        ui.add_space(leftover);
+                    }
+                    ui.min_rect()
+                };
+                // A plain child does not grow its parent, so the panel has to
+                // take the body's rect explicitly: this makes the content
+                // height equal the panel height, which is what egui stores as
+                // the panel's height for the next frame.
+                ui.expand_to_include_rect(body_used);
             });
         if close {
             self.show_panel = false;
@@ -6098,44 +6516,63 @@ impl KodemoApp {
         // back every frame fed the layout into itself, which made the terminal
         // creep smaller on each repaint.
         let height = panel.response.rect.height();
-        let near_edge = ctx.input(|i| {
-            i.pointer.any_released()
-                && i.pointer
-                    .interact_pos()
-                    .is_some_and(|p| (p.y - panel.response.rect.top()).abs() <= 10.0)
-        });
-        if !animating
-            && self.show_panel
-            && near_edge
-            && (height - self.settings.terminal_height).abs() > 1.0
-        {
-            self.settings.terminal_height = height;
-            self.settings_dirty = true;
+        let dragging = ctx
+            .read_response(panel_id.with("__resize"))
+            .is_some_and(|response| response.dragged());
+        let pointer_busy = ctx.input(|i| i.pointer.any_down() || i.pointer.any_released());
+        if !animating && self.show_panel {
+            if dragging || pointer_busy {
+                let near_edge = ctx.input(|i| {
+                    i.pointer.any_released()
+                        && i.pointer
+                            .interact_pos()
+                            .is_some_and(|p| (p.y - panel.response.rect.top()).abs() <= 10.0)
+                });
+                if near_edge && (height - self.settings.terminal_height).abs() > 1.0 {
+                    self.settings.terminal_height = height;
+                    self.settings_dirty = true;
+                    self.bottom_height_applied = height;
+                }
+            } else {
+                // A layout saved by an older run, or by a window too small for
+                // the setting, can differ from the configured height. Drop it
+                // once so `default_height` applies again; a drag in progress is
+                // never interrupted.
+                let target = full_height.min(available_height).max(MIN_HEIGHT);
+                if (height - target).abs() > 0.5 && (self.bottom_height_applied - target).abs() > 0.5 {
+                    self.bottom_height_applied = target;
+                    ctx.data_mut(|data| {
+                        data.remove::<egui::containers::panel::PanelState>(panel_id);
+                    });
+                    ctx.request_repaint();
+                }
+            }
         }
     }
 
     fn show_preview_panel(&mut self, ctx: &egui::Context) {
-        if self.show_preview {
+        let open = self.focus_preview_open();
+        if open {
             self.ensure_preview();
             self.sync_preview_target(false);
         }
         let palette = self.palette.clone();
         let lang = self.lang();
-        let slide_time = if self.settings.animations { 0.18 } else { 0.0 };
+        let slide_time = if self.settings.animations_enabled() { 0.22 } else { 0.0 };
         let slide_t = if slide_time > 0.0 {
             ctx.animate_bool_with_time_and_easing(
                 Id::new("kodemo-preview-slide"),
-                self.show_preview,
+                open,
                 slide_time,
                 egui::emath::easing::cubic_out,
             )
-        } else if self.show_preview {
+        } else if open {
             1.0
         } else {
             0.0
         };
         let animating = slide_t < 0.999;
-        let settled = if self.show_preview {
+        let settled = if open {
             slide_t >= 0.999
         } else {
             slide_t <= 0.001
@@ -6143,10 +6580,10 @@ impl KodemoApp {
         if !settled {
             // Keep frames coming from the very first frame of the slide; see
             // the terminal panel for why "animating" alone is not enough.
-            ctx.request_repaint_after(Duration::from_millis(16));
+            ctx.request_repaint();
         }
         if slide_t <= 0.001 {
-            if !self.show_preview && self.preview.is_active() {
+            if !open && self.preview.is_active() {
                 self.preview.stop();
             }
             return;
@@ -6155,7 +6592,7 @@ impl KodemoApp {
         // drag below may change it. Letting egui resize a panel that contains
         // a reparented X11 child caused the WebView to creep wider on pointer
         // motion, so this edge owns the interaction instead.
-        if self.show_preview && !animating && !self.overlay_open(ctx) {
+        if open && !animating && !self.overlay_open(ctx) {
             let screen = ctx.screen_rect();
             let edge = screen.right() - self.preview_width;
             let pointer = ctx.input(|i| i.pointer.interact_pos());
@@ -6436,27 +6873,28 @@ impl KodemoApp {
     /// preview. Only one of the two embeds is open at a time.
     fn show_php_panel(&mut self, ctx: &egui::Context) {
         self.pending_php_rect = None;
+        let open = self.focus_php_open();
         let palette = self.palette.clone();
         let lang = self.lang();
         let screen = ctx.screen_rect();
-        let slide_time = if self.settings.animations { 0.18 } else { 0.0 };
+        let slide_time = if self.settings.animations_enabled() { 0.22 } else { 0.0 };
         let slide_t = if slide_time > 0.0 {
             // The PHP preview slides with the same smootherstep curve as the
             // terminal and the live preview, so every panel opens and closes
             // with one motion language.
             ctx.animate_bool_with_time_and_easing(
                 Id::new("kodemo-php-slide"),
-                self.show_php_admin,
+                open,
                 slide_time,
                 |t| t * t * t * (t * (t * 6.0 - 15.0) + 10.0),
             )
-        } else if self.show_php_admin {
+        } else if open {
             1.0
         } else {
             0.0
         };
         let animating = slide_t < 0.999;
-        let settled = if self.show_php_admin {
+        let settled = if open {
             slide_t >= 0.999
         } else {
             slide_t <= 0.001
@@ -6464,7 +6902,7 @@ impl KodemoApp {
         if !settled {
             // Same as the other panels: the first slide frame must schedule the
             // next one, or the motion waits for unrelated input.
-            ctx.request_repaint_after(Duration::from_millis(16));
+            ctx.request_repaint();
         }
         if slide_t <= 0.001 {
             return;
@@ -6655,12 +7093,75 @@ impl KodemoApp {
         }
     }
 
+    /// Draw the wallpaper behind everything: the UI blur over the whole window
+    /// and the editor blur over the code area. Both are single textured quads
+    /// in the background layer, so a frame costs at most one extra draw per
+    /// region and the blur itself is only computed when the slider moves.
+    fn paint_wallpaper(&mut self, ctx: &egui::Context) {
+        if self.wallpaper_applied != self.settings.editor_wallpaper {
+            self.wallpaper_applied = self.settings.editor_wallpaper.clone();
+            self.wallpaper = self.wallpaper_applied.as_deref().and_then(|path| {
+                crate::wallpaper::Wallpaper::load(ctx, std::path::Path::new(path))
+            });
+        }
+        let Some(wallpaper) = self.wallpaper.as_mut() else {
+            return;
+        };
+        let ui_tex = wallpaper.ui_texture(ctx, self.settings.ui_blur);
+        let aspect = wallpaper.aspect();
+        let rect = crate::wallpaper::cover_rect(ctx.screen_rect(), aspect);
+        let uv = egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        ctx.layer_painter(egui::LayerId::background())
+            .image(ui_tex, rect, uv, Color32::WHITE);
+    }
+
+    /// Sharp wallpaper behind the code editor.
+    ///
+    /// It is painted inside the central panel, not in the background layer:
+    /// the editor rect is only known after the side and bottom panels have
+    /// taken their space, and a rect from the previous frame left a bright
+    /// band under a panel that was still sliding.
+    fn paint_editor_wallpaper(&mut self, ui: &mut Ui, tint: Color32) {
+        let Some(wallpaper) = self.wallpaper.as_mut() else {
+            return;
+        };
+        let tex = wallpaper.editor_texture(ui.ctx(), self.settings.editor_blur);
+        let aspect = wallpaper.aspect();
+        let rect = crate::wallpaper::cover_rect(ui.ctx().screen_rect(), aspect);
+        let uv = egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        let area = ui.max_rect();
+        let painter = ui.painter().with_clip_rect(area);
+        painter.image(tex, rect, uv, Color32::WHITE);
+        // The panel fill was painted before this image, so the editor tint has
+        // to go back on top of it to keep the opacity setting.
+        painter.rect_filled(area, 0.0, tint);
+    }
+
     fn show_editor_area(&mut self, ctx: &egui::Context) {
         let palette = self.palette.clone();
         CentralPanel::default()
             .frame(Frame::NONE.fill(palette.editor))
             .show(ctx, |ui| {
-                self.show_tabs(ui);
+                self.paint_editor_wallpaper(ui, palette.editor);
+                // Focus Mode hides the tab strip until the pointer touches the
+                // top edge of the editor, then keeps it while the pointer is
+                // still over the strip itself.
+                let tabs_reveal = if self.settings.focus_mode {
+                    let top = ui.available_rect_before_wrap().top();
+                    let reveal = ui
+                        .ctx()
+                        .input(|i| i.pointer.interact_pos())
+                        .is_some_and(|p| {
+                            p.y <= top + 12.0 || (self.focus_tabs_reveal && p.y <= top + 38.0)
+                        });
+                    self.focus_tabs_reveal = reveal;
+                    reveal
+                } else {
+                    true
+                };
+                if tabs_reveal {
+                    self.show_tabs(ui);
+                }
                 self.show_breadcrumbs(ui);
                 self.show_editor_body(ui);
             });
@@ -6810,7 +7311,7 @@ impl KodemoApp {
                                         }
                                     });
                                     if let Some(rect) = active_rect {
-                                        let time = if self.settings.animations { 0.18 } else { 0.0 };
+                                        let time = if self.settings.animations_enabled() { 0.18 } else { 0.0 };
                                         let x = if time > 0.0 {
                                             ui.ctx().animate_value_with_time(
                                                 Id::new("kodemo-tab-indicator-x"),
@@ -7269,7 +7770,8 @@ impl KodemoApp {
         let mut cursor_char = self.docs[index].cursor_char;
         let pending_cursor = self.docs[index].pending_cursor.take();
         let mut edited = false;
-        let font = theme::editor_font(self.settings.editor_font_size);
+        let editor_font_size = self.settings.effective_editor_font_size();
+        let font = theme::editor_font(editor_font_size);
         let wrap = self.settings.word_wrap;
         let show_numbers = self.settings.line_numbers;
         let show_minimap = self.settings.minimap && ui.available_width() > 840.0;
@@ -7314,7 +7816,7 @@ impl KodemoApp {
         let line_count = text.lines().count().max(1);
         let digits = line_count.to_string().len().max(2) as f32;
         let gutter_width = if show_numbers {
-            16.0 + digits * self.settings.editor_font_size * 0.62
+            16.0 + digits * editor_font_size * 0.62
         } else {
             0.0
         };
@@ -7611,7 +8113,14 @@ impl KodemoApp {
                                             ),
                                         );
                                         let ghost_radius = button_radius(ui);
-                                        painter.rect_filled(block, ghost_radius, palette.editor);
+                                        // The ghost chip stays opaque even when the
+                                        // editor background is translucent, so ghost
+                                        // text never mixes with the wallpaper.
+                                        painter.rect_filled(
+                                            block,
+                                            ghost_radius,
+                                            crate::theme::resolve(&self.settings).editor,
+                                        );
                                         painter.rect_stroke(
                                             block,
                                             ghost_radius,
@@ -7714,7 +8223,7 @@ impl KodemoApp {
                                             Vec2::new(1.0, caret.height().max(4.0)),
                                         );
                                         ui.scroll_to_rect(
-                                            rect.expand2(Vec2::new(0.0, self.settings.editor_font_size)),
+                                            rect.expand2(Vec2::new(0.0, editor_font_size)),
                                             Some(Align::Center),
                                         );
                                     }
@@ -7749,11 +8258,53 @@ impl KodemoApp {
                                     // numbers on the left of it.
                                     let painter =
                                         painter.with_clip_rect(gutter.intersect(ui.clip_rect()));
+                                    // A line the review would change gets a red
+                                    // tint over its row and a green (fix) or red
+                                    // (removal) marker beside its number, so the
+                                    // wrong code and the correction are obvious
+                                    // without opening the review card.
+                                    let line_painter =
+                                        ui.painter().with_clip_rect(output.text_clip_rect);
                                     let mut line = 1usize;
                                     let mut draw_number = true;
                                     for row in &output.galley.rows {
                                         let y = top + row.rect.top();
                                         if draw_number {
+                                            if let Some(edit) = self
+                                                .ai_review_edits
+                                                .iter()
+                                                .find(|edit| edit.line + 1 == line)
+                                            {
+                                                let (mark, color) = if edit.text.is_some() {
+                                                    ("+", palette.success)
+                                                } else {
+                                                    ("-", palette.error)
+                                                };
+                                                line_painter.rect_filled(
+                                                    egui::Rect::from_min_size(
+                                                        Pos2::new(
+                                                            gutter.right() + 1.0,
+                                                            y,
+                                                        ),
+                                                        Vec2::new(
+                                                            (output.text_clip_rect.right()
+                                                                - gutter.right()
+                                                                - 2.0)
+                                                                .max(0.0),
+                                                            row.rect.height(),
+                                                        ),
+                                                    ),
+                                                    2.0,
+                                                    theme::alpha(palette.error, 28),
+                                                );
+                                                painter.text(
+                                                    Pos2::new(gutter.left() + 3.0, y),
+                                                    Align2::LEFT_TOP,
+                                                    mark,
+                                                    font.clone(),
+                                                    color,
+                                                );
+                                            }
                                             painter.text(
                                                 Pos2::new(gutter.right() - 7.0, y),
                                                 Align2::RIGHT_TOP,
@@ -7844,6 +8395,7 @@ impl KodemoApp {
             self.docs[index].last_edit = Instant::now();
             self.ai.suggestion = None;
             self.ai_underlines.clear();
+            self.ai_review_edits.clear();
             self.ai_due = None;
             self.ghost_attempts = 0;
             self.ghost_controls_rect = None;
@@ -8516,74 +9068,6 @@ impl KodemoApp {
                                     );
                                 }
                             });
-                        for (index, item) in items.iter().enumerate() {
-                            let (rect, response) = ui.allocate_exact_size(
-                                Vec2::new(ui.available_width(), row_height),
-                                Sense::click(),
-                            );
-                            if response.hovered() {
-                                hovered = Some(index);
-                            }
-                            if response.clicked() {
-                                clicked = Some(index);
-                            }
-                            let fill = if index == selected {
-                                theme::alpha(palette.accent, 26)
-                            } else if response.hovered() {
-                                palette.hover
-                            } else {
-                                Color32::TRANSPARENT
-                            };
-                            let painter = ui.painter();
-                            if fill != Color32::TRANSPARENT {
-                                painter.rect_filled(rect, button_radius(ui), fill);
-                            }
-                            let marker = egui::Rect::from_center_size(
-                                Pos2::new(rect.left() + 11.0, rect.center().y),
-                                Vec2::splat(6.0),
-                            );
-                            painter.circle_filled(
-                                marker.center(),
-                                2.6,
-                                if item.keyword { palette.accent } else { palette.fg_faint },
-                            );
-                            let font = FontId::monospace(11.8);
-                            let shown = item.label.as_deref().unwrap_or(&item.text);
-                            let matched_count = prefix
-                                .chars()
-                                .count()
-                                .min(shown.chars().count());
-                            let matched: String =
-                                shown.chars().take(matched_count).collect();
-                            let rest: String = shown.chars().skip(matched_count).collect();
-                            let matched_galley = painter.layout_no_wrap(
-                                matched,
-                                font.clone(),
-                                palette.accent,
-                            );
-                            let rest_galley =
-                                painter.layout_no_wrap(rest, font.clone(), palette.fg);
-                            let text_x = rect.left() + 22.0;
-                            let text_y =
-                                rect.center().y - matched_galley.size().y * 0.5;
-                            painter.galley(
-                                Pos2::new(text_x, text_y),
-                                matched_galley.clone(),
-                                palette.accent,
-                            );
-                            painter.galley(
-                                Pos2::new(text_x + matched_galley.size().x, text_y),
-                                rest_galley,
-                                palette.fg,
-                            );
-                            painter.text(
-                                Pos2::new(rect.right() - 4.0, rect.center().y),
-                                Align2::RIGHT_CENTER,
-                                item.detail,
-                                FontId::proportional(8.8),
-                                palette.fg_faint,
-                            );
-                        }
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new(if has_ghost {
@@ -8598,6 +9082,7 @@ impl KodemoApp {
                         );
                     });
             });
+            crate::wallpaper::paint_popup_blur(ctx, &mut self.wallpaper, self.settings.ui_blur, self.settings.ui_opacity, popup.response.rect, self.settings.ui_roundness as f32);
         self.completion.popup_rect = Some(popup.response.rect);
         self.completion.scroll_to_selected = false;
         if let Some(index) = clicked {
@@ -8678,12 +9163,17 @@ impl KodemoApp {
         // Red lines from a previous review no longer describe this answer.
         self.review_marked = false;
         self.ai_underlines.clear();
-        if self.ai.request_file_review(&text, language, &self.settings) {
+        self.ai_review_edits.clear();
+        let model_running = self.ai.request_file_review(&text, language, &self.settings);
+        // The local checks are already in `file_review` at this point, so the
+        // window opens on the next frame with or without the model.
+        self.review_marked = false;
+        if model_running {
             self.set_status(
                 t(
                     self.lang(),
-                    "Qwen is reviewing the file…",
-                    "Qwen está revisando o arquivo…",
+                    "Reviewing the file — local checks are ready, Qwen is adding more…",
+                    "Revisando o arquivo — as verificações locais estão prontas, o Qwen está acrescentando mais…",
                 ),
                 StatusKind::Info,
             );
@@ -8691,10 +9181,10 @@ impl KodemoApp {
             self.set_status(
                 t(
                     self.lang(),
-                    "The AI is not ready. Enable Local AI first.",
-                    "A IA não está pronta. Ative a IA local primeiro.",
+                    "Local review ready. Start the AI chat model for a deeper review.",
+                    "Revisão local pronta. Inicie o modelo de chat da IA para uma revisão mais profunda.",
                 ),
-                StatusKind::Warning,
+                StatusKind::Info,
             );
         }
     }
@@ -8760,7 +9250,7 @@ impl KodemoApp {
         let mut dismiss = false;
         let screen = ctx.screen_rect();
         let width = 360.0_f32.min(screen.width() - 40.0);
-        egui::Area::new(Id::new("kodemo-file-review"))
+let area = egui::Area::new(Id::new("kodemo-file-review"))
             .order(egui::Order::Foreground)
             .fixed_pos(Pos2::new(
                 (screen.right() - width - 18.0).max(8.0),
@@ -8803,8 +9293,8 @@ impl KodemoApp {
                         ui.label(
                             RichText::new(t(
                                 lang,
-                                "Qwen read the whole file. Lines it would change are marked red in the editor; the green line is the correction. Nothing changes until you accept.",
-                                "O Qwen leu o arquivo inteiro. As linhas que ele mudaria ficam vermelhas no editor; a linha verde é a correção. Nada muda até você aceitar.",
+                                "The review read the whole file. Wrong lines are tinted red: + is the green correction, - removes the line. Qwen's extra rows only appear after they pass the same checks. Nothing changes until you accept.",
+                                "A revisão leu o arquivo inteiro. As linhas erradas ficam vermelhas: + é a correção em verde e - remove a linha. As linhas extras do Qwen só aparecem depois de passarem nas mesmas verificações. Nada muda até você aceitar.",
                             ))
                             .size(9.8)
                             .color(palette.fg_muted),
@@ -8908,6 +9398,7 @@ impl KodemoApp {
                         });
                     });
             });
+            crate::wallpaper::paint_popup_blur(ctx, &mut self.wallpaper, self.settings.ui_blur, self.settings.ui_opacity, area.response.rect, self.settings.ui_roundness as f32);
         if accept {
             self.apply_file_review();
         } else if dismiss || ctx.input(|i| i.key_pressed(Key::Escape)) {
@@ -8940,11 +9431,16 @@ impl KodemoApp {
     fn set_prompt(&mut self, prompt: PromptDialog) {
         self.prompt_fading = false;
         self.prompt = Some(prompt);
+        // Every button that asks for input reaches this function, so the
+        // prompt cue does not have to be repeated at each call site.
+        crate::sound::prompt();
     }
 
     fn set_confirm(&mut self, dialog: ConfirmDialog) {
         self.confirm_fading = false;
         self.confirm = Some(dialog);
+        // A confirmation is the other kind of window that expects an answer.
+        crate::sound::prompt();
     }
 
     fn show_prompt(&mut self, ctx: &egui::Context) {
@@ -9039,6 +9535,7 @@ impl KodemoApp {
                             )
                             .clicked()
                         {
+                            crate::sound::click();
                             submit = true;
                         }
                         if ui
@@ -9052,6 +9549,7 @@ impl KodemoApp {
                             )
                             .clicked()
                         {
+                            crate::sound::click();
                             cancel = true;
                         }
                     });
@@ -9060,6 +9558,7 @@ impl KodemoApp {
                     submit = true;
                 }
             });
+            crate::wallpaper::paint_popup_blur(ctx, &mut self.wallpaper, self.settings.ui_blur, self.settings.ui_opacity, modal.response.rect, self.settings.ui_roundness as f32);
         if modal.backdrop_response.clicked() || ctx.input(|i| i.key_pressed(Key::Escape)) {
             cancel = true;
         }
@@ -9119,7 +9618,7 @@ impl KodemoApp {
         let lang = self.lang();
         let mut install = false;
         let mut cancel = false;
-        Modal::new(Id::new("kodemo-missing-tool"))
+let modal = Modal::new(Id::new("kodemo-missing-tool"))
             .frame(modal_frame_faded(&palette, alpha, self.settings.ui_roundness))
             .backdrop_color(Color32::from_black_alpha((120.0 * alpha) as u8))
             .show(ctx, |ui| {
@@ -9196,6 +9695,7 @@ impl KodemoApp {
                     }
                 });
             });
+            crate::wallpaper::paint_popup_blur(ctx, &mut self.wallpaper, self.settings.ui_blur, self.settings.ui_opacity, modal.response.rect, self.settings.ui_roundness as f32);
         if install {
             let command = format!("pkexec apt-get install -y {}", missing.packages());
             self.show_panel = true;
@@ -9429,6 +9929,12 @@ impl KodemoApp {
                     });
                 });
             });
+            crate::wallpaper::paint_popup_blur(ctx, &mut self.wallpaper, self.settings.ui_blur, self.settings.ui_opacity, modal.response.rect, self.settings.ui_roundness as f32);
+        // Every button in this dialog sets `action`; the backdrop and Escape
+        // do not count as a button press.
+        if action != 0 {
+            crate::sound::click();
+        }
         if modal.backdrop_response.clicked() || ctx.input(|i| i.key_pressed(Key::Escape)) {
             action = 3;
         }
@@ -9625,6 +10131,7 @@ impl KodemoApp {
                     }
                 }
             });
+            crate::wallpaper::paint_popup_blur(ctx, &mut self.wallpaper, self.settings.ui_blur, self.settings.ui_opacity, modal.response.rect, self.settings.ui_roundness as f32);
         if modal.backdrop_response.clicked() || ctx.input(|i| i.key_pressed(Key::Escape)) {
             close = true;
         }
@@ -9658,6 +10165,9 @@ impl KodemoApp {
         let mut cancel = false;
         let mut reset = false;
         let mut restyle = false;
+        // Transparency and blur only rebuild the palette: the fonts and the
+        // syntax highlight cache stay valid, so dragging a slider is cheap.
+        let mut appearance_only = false;
         let mut clear_cache = false;
         let mut reinstall = false;
         let modal = Modal::new(Id::new("kodemo-settings-dialog"))
@@ -9712,30 +10222,67 @@ impl KodemoApp {
                     .show(ui, |ui| {
                         settings_section(ui, t(lang, "Appearance", "Aparência"), &palette);
                         settings_row(ui, t(lang, "Theme", "Tema"), &palette, |ui| {
-                            ComboBox::from_id_salt("kodemo-settings-theme")
-                                .selected_text(theme_name(lang, &self.settings.theme))
-                                .width(230.0)
-                                .show_ui(ui, |ui| {
-                                    for name in theme::theme_names() {
-                                        if ui
-                                            .selectable_label(
-                                                self.settings.theme == *name,
-                                                theme_name(lang, name),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.settings.theme = (*name).to_owned();
-                                            if *name == "Custom"
-                                                && self.settings.custom_theme.is_none()
+                            ui.add_enabled_ui(!self.settings.accessibility, |ui| {
+                                ComboBox::from_id_salt("kodemo-settings-theme")
+                                    .selected_text(theme_name(lang, &self.settings.theme))
+                                    .width(230.0)
+                                    .show_ui(ui, |ui| {
+                                        for name in theme::theme_names() {
+                                            if ui
+                                                .selectable_label(
+                                                    self.settings.theme == *name,
+                                                    theme_name(lang, name),
+                                                )
+                                                .clicked()
                                             {
-                                                self.settings.custom_theme =
-                                                    Some(self.palette.clone());
+                                                self.settings.theme = (*name).to_owned();
+                                                if *name == "Custom"
+                                                    && self.settings.custom_theme.is_none()
+                                                {
+                                                    self.settings.custom_theme =
+                                                        Some(self.palette.clone());
+                                                }
+                                                restyle = true;
                                             }
-                                            restyle = true;
                                         }
-                                    }
-                                });
+                                    });
+                            });
                         });
+                        settings_row(
+                            ui,
+                            t(lang, "Accessibility mode", "Modo acessibilidade"),
+                            &palette,
+                            |ui| {
+                                let mut accessibility = self.settings.accessibility;
+                                if theme::checkbox(ui, &mut accessibility, "", &palette)
+                                    .on_hover_text(t(
+                                        lang,
+                                        "High contrast colors, no animations and larger text.",
+                                        "Cores de alto contraste, sem animações e texto maior.",
+                                    ))
+                                    .changed()
+                                {
+                                    self.settings.accessibility = accessibility;
+                                    if accessibility {
+                                        self.settings.accessibility_backup =
+                                            Some(crate::settings::AccessibilityBackup {
+                                                animations: self.settings.animations,
+                                                theme: self.settings.theme.clone(),
+                                            });
+                                        self.settings.theme = "High Contrast".to_owned();
+                                        self.settings.animations = false;
+                                    } else if let Some(backup) =
+                                        self.settings.accessibility_backup.take()
+                                    {
+                                        self.settings.animations = backup.animations;
+                                        self.settings.theme = backup.theme;
+                                    } else {
+                                        self.settings.animations = true;
+                                    }
+                                    restyle = true;
+                                }
+                            },
+                        );
                         settings_row(ui, t(lang, "Language", "Idioma"), &palette, |ui| {
                             for value in [Lang::En, Lang::Pt, Lang::Es] {
                                 if ui
@@ -9839,6 +10386,113 @@ impl KodemoApp {
                                 self.settings.custom_font_path = None;
                             }
                         });
+                        settings_row(
+                            ui,
+                            t(lang, "Editor wallpaper", "Papel de parede do editor"),
+                            &palette,
+                            |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(t(lang, "Choose image…", "Escolher imagem…"))
+                                                .size(10.5),
+                                        )
+                                        .fill(palette.panel_alt)
+                                        .corner_radius(button_radius(ui)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.open_import(ImportKind::Wallpaper);
+                                }
+                                if self.settings.editor_wallpaper.is_some()
+                                    && ui
+                                        .small_button("×")
+                                        .on_hover_text(t(
+                                            lang,
+                                            "Remove wallpaper",
+                                            "Remover papel de parede",
+                                        ))
+                                        .clicked()
+                                {
+                                    self.settings.editor_wallpaper = None;
+                                    self.settings_dirty = true;
+                                    if self.settings.theme == "Wallpaper" {
+                                        restyle = true;
+                                    }
+                                    appearance_only = true;
+                                }
+                            },
+                        );
+                        settings_row(
+                            ui,
+                            t(lang, "Editor transparency", "Transparência do editor"),
+                            &palette,
+                            |ui| {
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut self.settings.editor_opacity, 30..=100)
+                                            .suffix(" %"),
+                                    )
+                                    .changed()
+                                {
+                                    appearance_only = true;
+                                }
+                            },
+                        );
+                        settings_row(
+                            ui,
+                            t(lang, "Editor blur", "Desfoque do editor"),
+                            &palette,
+                            |ui| {
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut self.settings.editor_blur,
+                                            0..=crate::wallpaper::MAX_BLUR,
+                                        )
+                                        .suffix(" px"),
+                                    )
+                                    .changed()
+                                {
+                                    appearance_only = true;
+                                }
+                            },
+                        );
+                        settings_row(
+                            ui,
+                            t(lang, "UI transparency", "Transparência da interface"),
+                            &palette,
+                            |ui| {
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut self.settings.ui_opacity, 30..=100)
+                                            .suffix(" %"),
+                                    )
+                                    .changed()
+                                {
+                                    appearance_only = true;
+                                }
+                            },
+                        );
+                        settings_row(
+                            ui,
+                            t(lang, "UI blur", "Desfoque da interface"),
+                            &palette,
+                            |ui| {
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut self.settings.ui_blur,
+                                            0..=crate::wallpaper::MAX_BLUR,
+                                        )
+                                        .suffix(" px"),
+                                    )
+                                    .changed()
+                                {
+                                    appearance_only = true;
+                                }
+                            },
+                        );
                         settings_row(ui, t(lang, "Kodemo title bar", "Barra de título do Kodemo"), &palette, |ui| {
                             if theme::checkbox(ui, &mut self.settings.custom_titlebar, "", &palette).changed() {
                                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Decorations(
@@ -9937,8 +10591,30 @@ impl KodemoApp {
                             });
                         });
                         settings_row(ui, t(lang, "Animations", "Animações"), &palette, |ui| {
-                            if theme::checkbox(ui, &mut self.settings.animations, "", &palette).changed() {
-                                restyle = true;
+                            ui.add_enabled_ui(!self.settings.accessibility, |ui| {
+                                if theme::checkbox(ui, &mut self.settings.animations, "", &palette)
+                                    .changed()
+                                {
+                                    restyle = true;
+                                }
+                            });
+                        });
+                        settings_row(ui, t(lang, "Focus mode", "Modo foco"), &palette, |ui| {
+                            theme::checkbox(ui, &mut self.settings.focus_mode, "", &palette)
+                                .on_hover_text(t(
+                                    lang,
+                                    "Hide the side panels, status bar and tabs; they show when the mouse touches the edge of the window.",
+                                    "Oculta os painéis laterais, a barra de status e as abas; eles aparecem quando o mouse toca a borda da janela.",
+                                ));
+                        });
+                        settings_row(ui, t(lang, "UI sounds", "Sons da interface"), &palette, |ui| {
+                            if theme::checkbox(ui, &mut self.settings.ui_sounds, "", &palette).changed() {
+                                crate::sound::set_enabled(self.settings.ui_sounds);
+                                // Play the click only after enabling, so the
+                                // switch proves itself right away.
+                                if self.settings.ui_sounds {
+                                    crate::sound::click();
+                                }
                             }
                         });
 
@@ -10266,6 +10942,7 @@ impl KodemoApp {
                     });
                 });
             });
+            crate::wallpaper::paint_popup_blur(ctx, &mut self.wallpaper, self.settings.ui_blur, self.settings.ui_opacity, modal.response.rect, self.settings.ui_roundness as f32);
         let _ = modal;
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             cancel = true;
@@ -10284,6 +10961,11 @@ impl KodemoApp {
         }
         if restyle {
             self.apply_theme(ctx);
+        } else if appearance_only {
+            self.palette = resolve_palette(&self.settings);
+            theme::apply_style(ctx, &self.settings, &self.palette);
+            self.settings_dirty = true;
+            ctx.request_repaint();
         }
         if cancel {
             if let Some(snapshot) = self.settings_snapshot.take() {
@@ -10312,6 +10994,8 @@ impl KodemoApp {
         } else if close {
             self.settings_open = false;
         }
+        // One sync covers the checkbox, Save, Cancel and Reset.
+        crate::sound::set_enabled(self.settings.ui_sounds);
         if clear_cache {
             self.clear_cache();
         }
@@ -10524,7 +11208,10 @@ impl KodemoApp {
                                     )
                                     .fill(palette.accent)
                                     .corner_radius(button_radius(ui))
-                                    .min_size(Vec2::new(76.0, 26.0)),
+                                    .min_size(Vec2::new(
+                                        label_width(ui, t(lang, "Apply", "Aplicar"), 10.5) + 26.0,
+                                        26.0,
+                                    )),
                                 )
                                 .clicked()
                             {
@@ -10542,6 +11229,7 @@ impl KodemoApp {
                         });
                     });
             });
+            crate::wallpaper::paint_popup_blur(ctx, &mut self.wallpaper, self.settings.ui_blur, self.settings.ui_opacity, area.response.rect, self.settings.ui_roundness as f32);
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             close = true;
         }
@@ -10819,6 +11507,7 @@ impl KodemoApp {
                     }
                 });
             });
+            crate::wallpaper::paint_popup_blur(ctx, &mut self.wallpaper, self.settings.ui_blur, self.settings.ui_opacity, modal.response.rect, self.settings.ui_roundness as f32);
         if copy {
             ctx.copy_text(self.design_css());
         }
@@ -10914,6 +11603,10 @@ impl KodemoApp {
         // A bit shorter than the window so the sheet reads as a card rather
         // than a second window; every tab still scrolls through its content.
         let page_height = (screen.height() * 0.78).clamp(260.0, 600.0);
+        // The action row is pinned outside the scroll body, so the tabs' text
+        // can be as long or as short as it wants and the buttons never move.
+        let footer_height = 102.0;
+        let scroll_height = (page_height - footer_height).max(120.0);
         // The modal Area centres itself from the size it measured on the
         // previous frame, so a growing scroll body drifts downwards and gets
         // clipped at the window edge. Anchor at an explicit top-left instead,
@@ -10957,7 +11650,7 @@ impl KodemoApp {
                     .id_salt("kodemo-about-page")
                     // One page-level scroll keeps the hero at full width
                     // without clipping the body on short screens.
-                    .max_height(page_height)
+                    .max_height(scroll_height)
                     // A stable height keeps the centered sheet from drifting
                     // as the scroll body grows between tabs.
                     .auto_shrink([false, false])
@@ -11331,7 +12024,19 @@ impl KodemoApp {
                                     }
                                 }
                             });
-                        ui.add_space(8.0);
+                    });
+                    });
+                // Fixed footer below the scroll body: shortest tab or tallest
+                // tab, Keyboard shortcuts and Close stay at the same spot.
+                Frame::NONE
+                    .inner_margin(Margin {
+                        left: 18,
+                        right: 18,
+                        top: 2,
+                        bottom: 0,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(card_width - 36.0);
                         ui.separator();
                         ui.add_space(4.0);
                         // ── Creator note ──────────────────────────────────────
@@ -11374,8 +12079,8 @@ impl KodemoApp {
                                         RichText::new(t(lang, "Keyboard shortcuts", "Atalhos de teclado"))
                                             .size(10.4),
                                     )
-                                                                        .fill(palette.panel_alt)
-                                        .corner_radius(button_radius(ui)),
+                                    .fill(palette.panel_alt)
+                                    .corner_radius(button_radius(ui)),
                                 )
                                 .clicked()
                             {
@@ -11397,9 +12102,9 @@ impl KodemoApp {
                                 }
                             });
                         });
-                        });
                     });
             });
+            crate::wallpaper::paint_popup_blur(ctx, &mut self.wallpaper, self.settings.ui_blur, self.settings.ui_opacity, modal.response.rect, self.settings.ui_roundness as f32);
         if modal.backdrop_response.clicked() || ctx.input(|i| i.key_pressed(Key::Escape)) {
             close = true;
         }
@@ -11532,6 +12237,7 @@ impl KodemoApp {
                     });
                 });
             });
+            crate::wallpaper::paint_popup_blur(ctx, &mut self.wallpaper, self.settings.ui_blur, self.settings.ui_opacity, modal.response.rect, self.settings.ui_roundness as f32);
         if modal.backdrop_response.clicked() || ctx.input(|i| i.key_pressed(Key::Escape)) {
             close = true;
         }
@@ -11576,10 +12282,12 @@ impl KodemoApp {
             return;
         }
         if self.detective.is_none() {
+            // Full 1024x1536 source, no thumbnail: the mascot is drawn from
+            // its native pixels, and the mipmaps keep the downscale clean.
             let image = image::load_from_memory(include_bytes!("../assets/kodemi-detective.png"))
                 .ok()
                 .map(|image| {
-                    let image = image.thumbnail(320, 320).to_rgba8();
+                    let image = image.to_rgba8();
                     let size = [image.width() as usize, image.height() as usize];
                     egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw())
                 });
@@ -11587,14 +12295,19 @@ impl KodemoApp {
                 self.detective = Some(ctx.load_texture(
                     "kodemi-detective",
                     color,
-                    egui::TextureOptions::LINEAR,
+                    egui::TextureOptions {
+                        magnification: egui::TextureFilter::Linear,
+                        minification: egui::TextureFilter::Linear,
+                        mipmap_mode: Some(egui::TextureFilter::Linear),
+                        ..Default::default()
+                    },
                 ));
             }
         }
         let palette = self.palette.clone();
         let mut close = false;
         let mut action = false;
-        Modal::new(Id::new("kodemo-maintenance-popup"))
+let modal = Modal::new(Id::new("kodemo-maintenance-popup"))
             .frame(modal_frame_faded(&palette, alpha, self.settings.ui_roundness))
             .backdrop_color(Color32::from_black_alpha((120.0 * alpha) as u8))
             .show(ctx, |ui| {
@@ -11682,6 +12395,7 @@ impl KodemoApp {
                     });
                 });
             });
+            crate::wallpaper::paint_popup_blur(ctx, &mut self.wallpaper, self.settings.ui_blur, self.settings.ui_opacity, modal.response.rect, self.settings.ui_roundness as f32);
         if action {
             if update.is_some() {
                 fs_util::open_external("https://github.com/miguel04685/kodemo/releases");
@@ -12289,6 +13003,8 @@ fn activity_button(
     tooltip: &str,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(46.0, 42.0), Sense::click());
+    // The caller picks the cue: a slide for the sidebar activities, a click for
+    // Settings and About.
     let pill = rect.shrink2(Vec2::new(4.0, 3.0));
     let radius = button_radius(ui);
     if active {
@@ -12338,6 +13054,9 @@ fn inline_icon_button(
     tooltip: &str,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    if response.clicked() {
+        crate::sound::click();
+    }
     if response.hovered() {
         ui.painter()
             .rect_filled(rect, button_radius(ui), theme::alpha(color, 38));
@@ -12368,6 +13087,9 @@ fn icon_button(
     tooltip: &str,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    if response.clicked() {
+        crate::sound::click();
+    }
     if response.hovered() {
         ui.painter().rect_filled(rect, button_radius(ui), palette.hover);
     }
@@ -12388,6 +13110,9 @@ fn small_icon_button(
     tooltip: &str,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+    if response.clicked() {
+        crate::sound::click();
+    }
     if response.hovered() {
         ui.painter().rect_filled(rect, button_radius(ui), palette.hover);
     }
@@ -12505,6 +13230,11 @@ fn menu_item(
         .min_size(Vec2::new(220.0, 0.0))
         .frame(false);
     if ui.add(button).clicked() {
+        if matches!(command, Command::ToggleSidebar) {
+            crate::sound::slide();
+        } else {
+            crate::sound::click();
+        }
         *out = Some(command);
         ui.close_menu();
     }
@@ -12522,13 +13252,21 @@ fn menu_toggle(
     menu_item(ui, &text, shortcut, command, out);
 }
 
+/// Width in points of a label at the given font size. Buttons use it so their
+/// box follows the number of letters instead of a fixed size, which keeps a
+/// longer translation from clipping and a short one from looking padded.
+fn label_width(ui: &Ui, label: &str, size: f32) -> f32 {
+    ui.painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(size), Color32::WHITE)
+        .size()
+        .x
+}
+
 fn title_run_width(ui: &Ui, label: &str) -> f32 {
-    let text = ui.painter().layout_no_wrap(
-        label.to_owned(),
-        FontId::proportional(11.5),
-        Color32::WHITE,
-    );
-    (24.0 + text.size().x + 14.0).clamp(76.0, 154.0)
+    // Play icon plus its gap on the left, the measured label, and the same
+    // padding on the right. No fixed box, so "Run" and "Executar" each get
+    // the width their letters need.
+    (26.0 + label_width(ui, label, 11.5) + 12.0).max(50.0)
 }
 
 fn title_run_button(
@@ -12539,6 +13277,9 @@ fn title_run_button(
 ) -> egui::Response {
     let width = title_run_width(ui, label);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click());
+    if response.clicked() {
+        crate::sound::click();
+    }
     let fill = if response.is_pointer_button_down_on() {
         theme::alpha(palette.accent, 255)
     } else if response.hovered() {
@@ -12584,6 +13325,9 @@ fn window_control_button(
     tooltip: &str,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(34.0, 26.0), Sense::click());
+    if response.clicked() {
+        crate::sound::click();
+    }
     let close = matches!(kind, WindowControl::Close);
     let fill = if close && response.hovered() {
         theme::alpha(Color32::from_rgb(220, 38, 38), 220)
@@ -12700,13 +13444,11 @@ fn energy_saver_button(ui: &mut Ui, active: bool, palette: &ThemePalette, toolti
     response.on_hover_text(tooltip)
 }
 
-/// The start-page logo. 256 px is plenty for the 92 px mark even on HiDPI
-/// displays and costs 256 KiB of texture memory instead of 4 MiB.
+/// The Kodemo mark, uploaded from the 1024 px source with its own pixels: the
+/// GPU mipmaps handle every display size, so the icon keeps its original
+/// resolution and colours instead of a baked-in downscale.
 fn load_logo(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     let image = image::load_from_memory(include_bytes!("../assets/kodemo-icon.png")).ok()?;
-    // Lanczos keeps the small mark crisp instead of smearing its edges the
-    // way a cheap bilinear downscale does.
-    let image = image.resize(256, 256, image::imageops::FilterType::Lanczos3);
     let rgba = image.to_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
     let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());

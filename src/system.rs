@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::path::Path;
 use std::time::Instant;
 
 #[derive(Clone, Debug, Default)]
@@ -160,9 +161,10 @@ fn clock_ticks_per_second() -> i64 {
     }
 }
 
-/// Sum utime+stime (clock ticks) and resident memory (kB) over `root` and all
-/// of its descendants. This is what the task manager would call the app's
-/// whole tree: the editor, the WebKit webview and the local Qwen server.
+/// Sum utime+stime (clock ticks) and resident memory (kB) over every process
+/// that belongs to Kodemo: this process, every other process that runs a
+/// Kodemo binary or helper, and all of their descendants. A detached helper
+/// or a second Kodemo window is counted too, not only the children of `root`.
 fn process_tree_usage(root: u32) -> (Option<u64>, Option<u64>) {
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut usage: HashMap<u32, (u64, u64)> = HashMap::new();
@@ -183,6 +185,11 @@ fn process_tree_usage(root: u32) -> (Option<u64>, Option<u64>) {
         }
     }
     let mut stack = vec![root];
+    for pid in usage.keys().copied() {
+        if pid != root && process_is_kodemo(pid) {
+            stack.push(pid);
+        }
+    }
     let mut seen = HashSet::new();
     let mut ticks = 0u64;
     let mut rss = 0u64;
@@ -201,6 +208,31 @@ fn process_tree_usage(root: u32) -> (Option<u64>, Option<u64>) {
         }
     }
     (found.then_some(ticks), found.then_some(rss))
+}
+
+/// True when the executable of `pid` is Kodemo itself, a `kodemo*` helper, or
+/// a program installed under a `kodemo` directory (the webview helper in
+/// libexec, the bundled llama-server in the data directory).
+fn process_is_kodemo(pid: u32) -> bool {
+    let Ok(exe) = fs::read_link(format!("/proc/{pid}/exe")) else {
+        return false;
+    };
+    let exe = exe.to_string_lossy();
+    let path = Path::new(exe.trim_end_matches(" (deleted)"));
+    if let Ok(me) = std::env::current_exe() {
+        if fs::canonicalize(me).ok().as_deref() == Some(path) {
+            return true;
+        }
+    }
+    if path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("kodemo"))
+    {
+        return true;
+    }
+    path.parent()
+        .is_some_and(|dir| dir.components().any(|part| part.as_os_str() == "kodemo"))
 }
 
 /// `(ppid, utime+stime ticks, VmRSS kB)` for one pid, read from /proc.
@@ -244,6 +276,12 @@ mod tests {
         let (ticks, rss) = process_tree_usage(std::process::id());
         assert!(ticks.is_some());
         assert!(rss.unwrap_or(0) > 0);
+    }
+
+    #[test]
+    fn own_process_counts_as_kodemo() {
+        // The test binary sits in target/debug/deps as a `kodemo-*` file.
+        assert!(process_is_kodemo(std::process::id()));
     }
 
     #[test]
