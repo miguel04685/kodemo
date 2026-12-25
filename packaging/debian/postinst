@@ -89,12 +89,25 @@ echo "  ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
 printf '\033[0m'
 echo ""
 
-if [ -n "$TARGET_USER" ] && [ "$TARGET_USER" != "root" ] && [ -n "${DISPLAY:-}" ]; then
+if [ -n "$TARGET_USER" ] && [ "$TARGET_USER" != "root" ] && [ -n "$TARGET_HOME" ] && [ -n "${DISPLAY:-}" ]; then
     # Use Kodemo's own completion window. Yad renders an --image beside the
     # text even with --image-on-top on 0.40, so the native egui screen is the
     # only way to guarantee the same 720x520 centered layout and type scale as
-    # `kodemo --setup-done`.
-    runuser -u "$TARGET_USER" -- env DISPLAY="$DISPLAY" \
+    # `kodemo --setup-done`. Pass the user's session environment too: without
+    # HOME the sound cache cannot be written and without the runtime/audio
+    # paths the success cue has no sound server to reach.
+    TARGET_UID="$(id -u "$TARGET_USER" 2>/dev/null || true)"
+    RUNTIME_DIR="${XDG_RUNTIME_DIR:-}"
+    if [ -z "$RUNTIME_DIR" ] && [ -n "$TARGET_UID" ]; then
+        RUNTIME_DIR="/run/user/$TARGET_UID"
+    fi
+    runuser -u "$TARGET_USER" -- env \
+        HOME="$TARGET_HOME" \
+        DISPLAY="$DISPLAY" \
+        WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-}" \
+        XAUTHORITY="${XAUTHORITY:-}" \
+        XDG_RUNTIME_DIR="$RUNTIME_DIR" \
+        DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$RUNTIME_DIR/bus}" \
         /usr/bin/kodemo --setup-done >/dev/null 2>&1 || true
 fi
 

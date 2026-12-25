@@ -3,7 +3,7 @@
 
 use crate::settings::home_dir;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -162,9 +162,20 @@ pub fn play(sound: Sound) {
     }
     *last = Some((sound, now));
     drop(last);
-    let Ok(path) = materialize(sound) else {
-        return;
-    };
+    // Probing the audio players can wait a short moment for one that cannot
+    // reach the sound server, so it runs off the UI thread: a button press
+    // never blocks on the player start-up.
+    let _ = thread::Builder::new()
+        .name("kodemo-sound-play".to_owned())
+        .spawn(move || {
+            let Ok(path) = materialize(sound) else {
+                return;
+            };
+            play_file(&path);
+        });
+}
+
+fn play_file(path: &Path) {
     // pw-play/paplay/aplay start in a few milliseconds for PCM and request a
     // small device latency. The decoder players stay as a last resort.
     let players: &[(&str, &[&str])] = &[
@@ -175,25 +186,74 @@ pub fn play(sound: Sound) {
         ("ffplay", &["-nodisp", "-autoexit", "-loglevel", "quiet"]),
     ];
     for (program, args) in players {
-        let child = Command::new(program)
+        let mut command = Command::new(program);
+        command
             .args(*args)
-            .arg(&path)
+            .arg(path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        if let Ok(mut child) = child {
-            // Without a wait the finished players stay as zombie processes for
-            // the life of the editor. Reap each one on its own short thread so
-            // the press never blocks on the clip's length.
-            let _ = thread::Builder::new()
-                .name("kodemo-sound-reap".to_owned())
-                .spawn(move || {
-                    let _ = child.wait();
-                });
-            return;
+            .stderr(Stdio::null());
+        apply_audio_env(&mut command);
+        let Ok(mut child) = command.spawn() else {
+            continue;
+        };
+        // A player that cannot find or open the sound server exits within a
+        // few milliseconds. If the process is still running after this short
+        // window it is really playing the clip; move it to a reaper thread so
+        // no zombie stays behind. A quick failure falls through to the next
+        // player, which is what makes the setup-done cue audible even when
+        // `pw-play` exists but PipeWire is not the active sound server.
+        let started = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if status.success() {
+                        return;
+                    }
+                    break;
+                }
+                Ok(None) => {
+                    if started.elapsed() >= Duration::from_millis(140) {
+                        let _ = thread::Builder::new()
+                            .name("kodemo-sound-reap".to_owned())
+                            .spawn(move || {
+                                let _ = child.wait();
+                            });
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(8));
+                }
+                Err(_) => break,
+            }
         }
     }
+}
+
+/// Give player processes the per-user session paths when Kodemo was started
+/// from a launcher that dropped them (the package post-install step switches
+/// users with only DISPLAY set). Existing values always win.
+fn apply_audio_env(command: &mut Command) {
+    #[cfg(target_os = "linux")]
+    {
+        let uid = unsafe { libc::geteuid() };
+        let runtime = PathBuf::from(format!("/run/user/{uid}"));
+        if std::env::var_os("XDG_RUNTIME_DIR").is_none() && runtime.is_dir() {
+            command.env("XDG_RUNTIME_DIR", &runtime);
+        }
+        let pulse = runtime.join("pulse/native");
+        if std::env::var_os("PULSE_SERVER").is_none() && pulse.exists() {
+            command.env("PULSE_SERVER", format!("unix:{}", pulse.display()));
+        }
+        let bus = runtime.join("bus");
+        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() && bus.exists() {
+            command.env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                format!("unix:path={}", bus.display()),
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = command;
 }
 
 fn materialize(sound: Sound) -> Result<PathBuf, std::io::Error> {

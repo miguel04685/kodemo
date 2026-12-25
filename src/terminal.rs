@@ -11,7 +11,6 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
-use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineKind {
@@ -154,6 +153,9 @@ impl Terminal {
     }
 
     fn start_process(&mut self, command: String, mut process: Command, remember: bool) {
+        // A new command always brings the view back to the live output, even
+        // when the user was reading older lines.
+        self.follow = true;
         if remember {
             self.history_index = None;
             self.history.retain(|item| item != &command);
@@ -252,12 +254,42 @@ impl Terminal {
         let max_offset =
             (self.lines.len() as f32 * row_height - body_height).max(0.0);
 
-        // Wheel input moves the target, never the view directly.
-        let wheel = ui.input(|i| i.raw_scroll_delta.y);
+        let input_id = egui::Id::new("kodemo-terminal-input");
+        let input_focused = ui.memory(|memory| memory.has_focus(input_id));
+        // Wheel input moves the target, never the view directly. Ctrl/Cmd +
+        // wheel is a zoom gesture, so it is left to the rest of the UI.
         let pointer = ui.ctx().pointer_hover_pos();
-        if wheel != 0.0 && pointer.is_some_and(|pos| body_rect.contains(pos)) {
+        let over_body = pointer.is_some_and(|pos| body_rect.contains(pos));
+        let (wheel, modifiers) = ui.input(|i| (i.raw_scroll_delta.y, i.modifiers));
+        if over_body && wheel != 0.0 && !modifiers.ctrl && !modifiers.command {
             self.follow = false;
-            self.scroll_target = (self.scroll_target - wheel).clamp(0.0, max_offset);
+            // One free-spin notch must not skip several screens at once; a
+            // single frame moves at most one viewport, then the easing glides
+            // the rest of the way.
+            let limit = body_height.max(row_height * 4.0);
+            let delta = wheel.clamp(-limit, limit);
+            self.scroll_target = (self.scroll_target - delta).clamp(0.0, max_offset);
+        }
+        // Keyboard paging follows the focused terminal input, so PageUp and
+        // PageDown scroll the output without stealing keys from the editor.
+        if input_focused {
+            let page = body_height.max(row_height * 4.0);
+            if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageUp)) {
+                self.follow = false;
+                self.scroll_target = (self.scroll_target - page).clamp(0.0, max_offset);
+            }
+            if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageDown)) {
+                self.follow = false;
+                self.scroll_target = (self.scroll_target + page).clamp(0.0, max_offset);
+            }
+            if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Home)) {
+                self.follow = false;
+                self.scroll_target = 0.0;
+            }
+            if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::End)) {
+                self.follow = true;
+                self.scroll_target = max_offset;
+            }
         }
         if self.follow {
             self.scroll_target = max_offset;
@@ -265,16 +297,18 @@ impl Terminal {
         self.scroll_target = self.scroll_target.clamp(0.0, max_offset);
         // Frame-rate independent exponential easing: the remaining distance
         // shrinks by the same fraction per millisecond on 30 and 144 Hz.
+        // It repaints on the display's own vsync instead of an 8 ms timer so
+        // the glide is even and stops the moment it reaches the target.
         let dt = ui
             .input(|i| i.stable_dt)
             .clamp(0.001, 0.05) as f32;
-        let step = 1.0 - (-dt * 24.0).exp();
+        let step = 1.0 - (-dt * 26.0).exp();
         let gap = self.scroll_target - self.scroll_pos;
-        if gap.abs() <= 0.4 {
+        if gap.abs() <= 0.25 {
             self.scroll_pos = self.scroll_target;
         } else {
             self.scroll_pos += gap * step;
-            ui.ctx().request_repaint_after(Duration::from_millis(8));
+            ui.ctx().request_repaint();
         }
         let offset = self.scroll_pos.clamp(0.0, max_offset);
         let output = ScrollArea::vertical()
@@ -317,16 +351,19 @@ impl Terminal {
                 }
             });
         // Honour a scrollbar drag: the built-in bar moved the area away from
-        // our offset, so adopt its position instead of snapping back. Only
-        // while the button is held, otherwise the area's own wheel handling
-        // would be adopted on top of the eased offset and double the speed.
+        // our offset, so adopt its position instead of snapping back. This
+        // also works while following the output, so the bar can be grabbed at
+        // any time. Only while the button is held, otherwise the area's own
+        // wheel handling would be adopted on top of the eased offset and
+        // double the speed.
         let actual = output.state.offset.y;
         let dragging_bar = ui.input(|i| i.pointer.primary_down());
-        if !self.follow && dragging_bar && (actual - self.scroll_pos).abs() > 1.5 {
+        if dragging_bar && (actual - self.scroll_pos).abs() > 0.5 {
             self.scroll_pos = actual;
             self.scroll_target = actual;
+            self.follow = actual >= max_offset - 0.5;
         }
-        if self.scroll_target >= max_offset - 0.5 && max_offset > 0.0 {
+        if self.scroll_target >= max_offset - 0.5 {
             self.follow = true;
         }
 
@@ -345,7 +382,6 @@ impl Terminal {
             // Read Enter and the history keys before the TextEdit is built.
             // A single-line egui field consumes Enter to surrender focus, so
             // handling it afterwards made typed commands never run.
-            let input_id = egui::Id::new("kodemo-terminal-input");
             let focused = ui.memory(|memory| memory.has_focus(input_id));
             let enter = focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
             let up = focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp));

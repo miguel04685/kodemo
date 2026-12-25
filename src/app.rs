@@ -217,6 +217,17 @@ struct HighlightCache {
     galley: std::sync::Arc<egui::Galley>,
 }
 
+/// Precomputed minimap bars for one document and size. The minimap used to
+/// rescan up to 240 lines and allocate their strings on every frame; now the
+/// bars are rebuilt only when the text, document, size or theme changes.
+struct MinimapCache {
+    doc_id: u64,
+    text_hash: u64,
+    width: u32,
+    height: u32,
+    bars: Vec<(egui::Rect, Color32)>,
+}
+
 struct CompletionState {
     open: bool,
     doc_id: u64,
@@ -571,6 +582,7 @@ pub struct KodemoApp {
     pending_open: Option<(PathBuf, Option<usize>)>,
     pending_close_tab: Option<usize>,
     highlight_cache: Option<HighlightCache>,
+    minimap_cache: Option<MinimapCache>,
     file_cache: Option<(PathBuf, Vec<PathBuf>)>,
     completion: CompletionState,
     color_pick: Option<ColorPickState>,
@@ -788,6 +800,7 @@ impl KodemoApp {
             pending_open: None,
             pending_close_tab: None,
             highlight_cache: None,
+            minimap_cache: None,
             file_cache: None,
             completion: CompletionState::default(),
             color_pick: None,
@@ -1126,6 +1139,7 @@ impl KodemoApp {
             self.php_webview.reload();
         }
         self.highlight_cache = None;
+        self.minimap_cache = None;
         self.settings_dirty = true;
     }
 
@@ -3552,8 +3566,11 @@ fn resolve_palette(settings: &Settings) -> ThemePalette {
 impl eframe::App for KodemoApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         // The window itself is opaque; the alpha of `palette.bg` only lets the
-        // wallpaper show through inside the app.
-        theme::resolve(&self.settings).bg.to_normalized_gamma_f32()
+        // wallpaper show through inside the app. Use the cached palette and
+        // keep its colour channels at full opacity instead of resolving the
+        // theme (which may read the wallpaper metadata) every frame.
+        let bg = self.palette.bg;
+        Color32::from_rgb(bg.r(), bg.g(), bg.b()).to_normalized_gamma_f32()
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
@@ -7748,6 +7765,49 @@ impl KodemoApp {
             });
     }
 
+    fn draw_minimap(
+        &mut self,
+        ui: &mut Ui,
+        rect: egui::Rect,
+        doc_id: u64,
+        text: &str,
+        text_hash: u64,
+        palette: &ThemePalette,
+    ) {
+        let painter = ui.painter();
+        painter.rect_filled(rect, 0.0, palette.panel);
+        painter.vline(
+            rect.left() + 0.5,
+            rect.y_range(),
+            Stroke::new(1.0_f32, palette.border),
+        );
+        let width = rect.width().round().max(1.0) as u32;
+        let height = rect.height().round().max(1.0) as u32;
+        let valid = self.minimap_cache.as_ref().is_some_and(|cache| {
+            cache.doc_id == doc_id
+                && cache.text_hash == text_hash
+                && cache.width == width
+                && cache.height == height
+        });
+        if !valid {
+            let bars = minimap_bars(text, rect.width(), rect.height(), palette);
+            self.minimap_cache = Some(MinimapCache {
+                doc_id,
+                text_hash,
+                width,
+                height,
+                bars,
+            });
+        }
+        if let Some(cache) = &self.minimap_cache {
+            let origin = rect.min.to_vec2();
+            for (bar, color) in &cache.bars {
+                ui.painter()
+                    .rect_filled(bar.translate(origin), 0.5, *color);
+            }
+        }
+    }
+
     fn show_editor_body(&mut self, ui: &mut Ui) {
         self.editor_hover = None;
         if self.docs.is_empty() {
@@ -8119,7 +8179,7 @@ impl KodemoApp {
                                         painter.rect_filled(
                                             block,
                                             ghost_radius,
-                                            crate::theme::resolve(&self.settings).editor,
+                                            palette.editor,
                                         );
                                         painter.rect_stroke(
                                             block,
@@ -8331,7 +8391,13 @@ impl KodemoApp {
                     Vec2::new(minimap_width, full.height()),
                     Sense::hover(),
                 );
-                draw_minimap(ui, rect, &text, &palette);
+                let text_hash = self
+                    .highlight_cache
+                    .as_ref()
+                    .filter(|cached| cached.doc_id == doc_id)
+                    .map(|cached| cached.text_hash)
+                    .unwrap_or_else(|| util::fnv1a(text.as_bytes()));
+                self.draw_minimap(ui, rect, doc_id, &text, text_hash, &palette);
             }
         });
         self.editor_hover = editor_hover;
@@ -12955,26 +13021,25 @@ fn draw_diagnostic_underlines(
     }
 }
 
-fn draw_minimap(ui: &mut Ui, rect: egui::Rect, text: &str, palette: &ThemePalette) {
-    let painter = ui.painter();
-    painter.rect_filled(rect, 0.0, palette.panel);
-    painter.vline(
-        rect.left() + 0.5,
-        rect.y_range(),
-        Stroke::new(1.0_f32, palette.border),
-    );
+fn minimap_bars(
+    text: &str,
+    width: f32,
+    height: f32,
+    palette: &ThemePalette,
+) -> Vec<(egui::Rect, Color32)> {
     let lines: Vec<&str> = text.lines().take(240).collect();
     if lines.is_empty() {
-        return;
+        return Vec::new();
     }
-    let row = (rect.height() / lines.len() as f32).clamp(0.8, 2.6);
-    let mut y = rect.top() + 4.0;
+    let row = (height / lines.len() as f32).clamp(0.8, 2.6);
+    let mut y = 4.0;
+    let mut bars = Vec::with_capacity(lines.len());
     for line in &lines {
         let trimmed = line.trim_end();
         if !trimmed.trim().is_empty() {
             let indent = line.len() - line.trim_start().len();
-            let x = rect.left() + 5.0 + (indent as f32 * 0.55).min(rect.width() * 0.32);
-            let width = ((trimmed.len() as f32 * 0.9).min(rect.width() - 9.0)).max(2.0);
+            let x = 5.0 + (indent as f32 * 0.55).min(width * 0.32);
+            let bar_width = ((trimmed.len() as f32 * 0.9).min(width - 9.0)).max(2.0);
             let color = if trimmed.trim_start().starts_with("//")
                 || trimmed.trim_start().starts_with('#')
             {
@@ -12982,17 +13047,17 @@ fn draw_minimap(ui: &mut Ui, rect: egui::Rect, text: &str, palette: &ThemePalett
             } else {
                 theme::alpha(palette.fg_faint, 125)
             };
-            painter.rect_filled(
-                egui::Rect::from_min_size(Pos2::new(x, y), Vec2::new(width, row.max(1.0))),
-                0.5,
+            bars.push((
+                egui::Rect::from_min_size(Pos2::new(x, y), Vec2::new(bar_width, row.max(1.0))),
                 color,
-            );
+            ));
         }
         y += row + 0.7;
-        if y > rect.bottom() - 2.0 {
+        if y > height - 2.0 {
             break;
         }
     }
+    bars
 }
 
 fn activity_button(

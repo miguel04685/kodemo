@@ -20,6 +20,7 @@ mod php_server;
 mod preview;
 mod preview_server;
 mod plugins;
+mod render;
 mod run;
 mod settings;
 mod setup_gui;
@@ -60,6 +61,17 @@ fn main() {
     if args.iter().any(|arg| arg == "--version" || arg == "-V") {
         println!("Kodemo {}", env!("CARGO_PKG_VERSION"));
         return;
+    }
+    // An environment choice always wins, so the OpenGL relaunch after a
+    // failed Vulkan start can override a `--vulkan` argument on the command
+    // line instead of looping back into Vulkan.
+    if std::env::var_os(render::RENDERER_ENV).is_none() {
+        if args.iter().any(|arg| arg == "--opengl" || arg == "--glow") {
+            std::env::set_var(render::RENDERER_ENV, "opengl");
+        }
+        if args.iter().any(|arg| arg == "--vulkan") {
+            std::env::set_var(render::RENDERER_ENV, "vulkan");
+        }
     }
     if args.iter().any(|arg| arg == "--setup") {
         if args.iter().any(|arg| arg == "--tui") || !has_display() {
@@ -161,7 +173,7 @@ fn main() {
         viewport = viewport.with_icon(icon);
     }
 
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport,
         vsync: settings.vsync,
         // No MSAA, depth or stencil buffers: this UI is flat 2D, and asking
@@ -170,14 +182,16 @@ fn main() {
         multisampling: 0,
         depth_buffer: 0,
         stencil_buffer: 0,
-        // Always let glutin pick the best available config. In software mode
-        // `LIBGL_ALWAYS_SOFTWARE=1` makes Mesa expose the llvmpipe renderer;
-        // requesting `HardwareAcceleration::Off` here would instead require a
-        // config flagged as non-accelerated, which Mesa often does not expose.
+        // Always let the backend pick the best available config. In software
+        // mode `LIBGL_ALWAYS_SOFTWARE=1` makes Mesa expose the llvmpipe
+        // renderer; requesting `HardwareAcceleration::Off` here would instead
+        // require a config flagged as non-accelerated, which Mesa often does
+        // not expose.
         hardware_acceleration: eframe::HardwareAcceleration::Preferred,
         run_and_return: true,
         ..Default::default()
     };
+    let used_vulkan = render::configure(&mut options, software, settings.vsync);
 
     let panic_message = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let panic_for_hook = panic_message.clone();
@@ -214,7 +228,16 @@ fn main() {
     match result {
         Ok(Ok(())) => {}
         Ok(Err(reason)) => {
-            eprintln!("Kodemo: hardware rendering failed: {reason}");
+            eprintln!(
+                "Kodemo: {} rendering failed: {reason}",
+                if used_vulkan { "Vulkan" } else { "OpenGL" }
+            );
+            if used_vulkan {
+                eprintln!("Kodemo: retrying with OpenGL…");
+                if render::relaunch_with_opengl() {
+                    return;
+                }
+            }
             if !software && relaunch_software(&args) {
                 eprintln!("Kodemo: relaunching with software OpenGL…");
                 return;
@@ -292,6 +315,8 @@ fn print_help() {
         ("-h, --help", "Show this help and exit"),
         ("-V, --version", "Print the version and exit"),
         ("--software", "Force Mesa software OpenGL rendering"),
+        ("--vulkan", "Use the Vulkan renderer when a driver exists"),
+        ("--opengl", "Use the OpenGL renderer (default fallback)"),
         ("--no-setup", "Skip the first-run setup wizard"),
         ("--setup", "Open the graphical setup wizard"),
         ("--setup --tui", "Run setup in the terminal instead"),
@@ -558,13 +583,15 @@ fn run_error_window(message: &str) {
         return;
     }
     let message = message.to_owned();
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Kodemo — error")
             .with_inner_size([560.0, 500.0])
             .with_resizable(true),
         ..Default::default()
     };
+    // The error window is the last-resort surface: always use plain OpenGL.
+    options.renderer = eframe::Renderer::Glow;
     let _ = eframe::run_native(
         "Kodemo error",
         options,

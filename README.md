@@ -24,7 +24,8 @@ Written in 100% Rust · Built with egui · No Electron · No telemetry
 - **Native Rust binary.** One executable, no runtime, no Node.js.
 - **Lean on RAM.** About 65 MB idle on Linux; heavy features unload when idle.
 - **Zero telemetry.** Kodemo sends nothing to any server.
-- **Runs on old hardware.** OpenGL 2.0 and newer, with automatic software fallback.
+- **Runs on old hardware.** Vulkan when a GPU driver offers it, OpenGL 2.0 fallback, and automatic software rendering.
+- **Fast rendering path.** Vulkan (wgpu) replaces OpenGL automatically when a Vulkan driver is available. The installer and the IDE share the same choice.
 - **Cross-platform source.** Linux packages today; Windows and macOS can be built from source.
 
 ---
@@ -57,19 +58,21 @@ Embedded WebKitGTK preview for HTML, CSS and JS, served from a local port, with 
 
 ### Themes, wallpaper and transparency
 
-17 built-in themes, a theme built from the wallpaper colours, custom theme JSON import, custom TTF/OTF font import, AMOLED black mode, and an optional Kodemo-drawn title bar; every window edge still resizes. Click the Kodemo mark or name in the title bar to open its window menu: **Maximize** / **Restore**, **Minimize** and **Close Kodemo**. Drag the same block to move the window. **Settings → Appearance** offers:
+18 built-in themes, a theme built from the wallpaper colours, custom theme JSON import, custom TTF/OTF font import, AMOLED black mode, and an optional Kodemo-drawn title bar; every window edge still resizes. Click the Kodemo mark or name in the title bar to open its window menu: **Maximize** / **Restore**, **Minimize** and **Close Kodemo**. Drag the same block to move the window. **Settings → Appearance** offers:
 
 - **Editor wallpaper** — import a PNG, JPEG, WebP, BMP or GIF image; it is copied into Kodemo's config folder.
 - **Editor transparency** and **UI transparency** — separate opacity for the code area and the panels, 30–100 %.
 - **Editor blur** and **UI blur** — separate wallpaper blur behind the editor and behind the UI, 0–24 px.
 - **Theme from wallpaper** — reads the main colours from the editor wallpaper and builds a full theme: dark or light surfaces, an accent colour, borders and readable syntax colours. Choosing another wallpaper updates the theme.
 - **Focus mode** — hides the side panels, status bar and tabs. They slide back when the mouse touches the edge that owns them: the left edge for the sidebar, the right edge for live preview and PHP, the bottom edge for the status bar and the top of the editor for the tab strip.
+- **Accessibility mode** — locks the theme to High Contrast (black surfaces, white text, yellow accent), turns every animation off and makes UI and editor text 30 % larger. Turning it off restores the previous theme and animation setting.
+- **High Contrast theme** — a pure black, white and yellow palette with bright syntax colours and strong borders, also selectable on its own.
 
-The picture is decoded once (capped at 1280 px) and the blur is computed on a small copy only when the slider moves, so the render loop stays one textured quad per region. The same blur and transparency apply to popup windows: dialogs, the quick-open panel, the colour picker, the file review card, hover previews, the brand menu and the title-bar menus paint the blurred wallpaper behind their rounded frame while they are open, and stop as soon as they close. Other appearance controls: **Corner roundness**, **Shadow intensity**, **UI sounds** and **Kodemo title bar**. **CSS Design Tools** (`Ctrl+Shift+D`) inserts `border-radius`, `box-shadow` and `font-size` declarations. The About window keeps its Keyboard shortcuts and Close buttons pinned to the bottom of the sheet on every tab, and the Find in Files sidebar uses the same margin on its left and right edges.
+The picture is decoded once (capped at 1280 px) and the blur is computed on a small copy only when the slider moves, so the render loop stays one textured quad per region. Theme swatches, the minimap bars and the installer's ambient backdrop are cached in the same way, so each frame reuses them instead of recomputing them. The same blur and transparency apply to popup windows: dialogs, the quick-open panel, the colour picker, the file review card, hover previews, the brand menu and the title-bar menus paint the blurred wallpaper behind their rounded frame while they are open, and stop as soon as they close. Other appearance controls: **Corner roundness**, **Shadow intensity**, **UI sounds** and **Kodemo title bar**. **CSS Design Tools** (`Ctrl+Shift+D`) inserts `border-radius`, `box-shadow` and `font-size` declarations. The About window keeps its Keyboard shortcuts and Close buttons pinned to the bottom of the sheet on every tab, and the Find in Files sidebar uses the same margin on its left and right edges.
 
 ### Terminal and diagnostics
 
-A small built-in shell with history and a workspace-relative folder. Drag the top edge of the panel to resize it (150–620 px, limited by the window height); the new height is saved and the next open or close slide travels exactly that height. The panel slides up from the bottom edge with the same motion as the sidebar, turned 90°: the body keeps its settled layout and is clipped by the moving edge, so the terminal never reflows or rewraps mid-slide, and the panel rests at the configured height instead of an old stored one. Compiler and interpreter output is parsed into **Problems** with counts in the status bar; click a problem to jump to the line. Missing programs are reported before Run/Compile with an apt-install offer through `pkexec`. The Explorer refreshes when a command finishes.
+A small built-in shell with history and a workspace-relative folder. Drag the top edge of the panel to resize it (150–620 px, limited by the window height); the new height is saved and the next open or close slide travels exactly that height. The panel slides up from the bottom edge with the same motion as the sidebar, turned 90°: the body keeps its settled layout and is clipped by the moving edge, so the terminal never reflows or rewraps mid-slide, and the panel rests at the configured height instead of an old stored one. Scrolling over the output is eased frame by frame: the wheel and trackpad glide without jumping on fast spins, the scrollbar can be dragged at any time (even while following new output), `PageUp`/`PageDown` and `Ctrl+Home`/`Ctrl+End` scroll while the command input is focused, and starting a new command returns the view to the live output. Compiler and interpreter output is parsed into **Problems** with counts in the status bar; click a problem to jump to the line. Missing programs are reported before Run/Compile with an apt-install offer through `pkexec`. The Explorer refreshes when a command finishes.
 
 ### Hover previews and media
 
@@ -77,13 +80,13 @@ Hover an image, SVG, video or audio file in the explorer, picker or an editor pa
 
 ### UI sounds
 
-Every button and menu entry plays `click.wav`; buttons that open an input window play `prompt.wav`; buttons that show or hide a sidebar play `slide.wav`. One press plays one cue. Clips are mono 32 kHz PCM WAV embedded in the binary, mastered 12 dB below the originals. They are cached in `~/.cache/kodemo/sounds` (re-checked against the binary at startup) and played through `pw-play`, `paplay`, `aplay`, `mpv` or `ffplay`. Mute in **Settings → Appearance → UI sounds**.
+Every button and menu entry plays `click.wav`; buttons that open an input window play `prompt.wav`; buttons that show or hide a sidebar play `slide.wav`. One press plays one cue. Clips are mono 32 kHz PCM WAV embedded in the binary, mastered 12 dB below the originals. They are cached in `~/.cache/kodemo/sounds` (re-checked against the binary at startup) and played through `pw-play`, `paplay`, `aplay`, `mpv` or `ffplay`. If a player cannot reach the sound server it exits at once and Kodemo tries the next one; missing per-user session paths (`XDG_RUNTIME_DIR`, PulseAudio, D-Bus) are filled in for the player. The **Your setup is done!** window plays the success cue too, including when it opens from the package post-install step. Mute in **Settings → Appearance → UI sounds**.
 
 ### More
 
 - **Internationalization** — English, Português (Brasil) and Español, switchable live.
 - **Plugins** — manifests in `~/.local/share/kodemo/plugins/<name>` or `<workspace>/.kodemo/plugins/<name>` add top-bar menus and folder actions. See [PLUGINS.md](PLUGINS.md).
-- **Setup wizard** — three-step graphical wizard with a labeled progress bar, clickable theme swatches, a live editor preview, option cards for AI quality with a running download-size estimate, an install checklist and step status — or `kodemo --setup --tui`.
+- **Setup wizard** — three-step graphical wizard with a labeled progress bar, clickable theme swatches, a live editor preview, option cards for AI quality with a running download-size estimate, an install checklist and step status — or `kodemo --setup --tui`. The wizard uses the same Vulkan/OpenGL renderer choice as the editor, and its backdrop glow is drawn from one cached texture.
 - **Updates and recovery** — GitHub release check and a crash window with the error log.
 - **Energy Saver** — fewer animations, no ghost text, AMOLED black, WebView suspended and the PHP server stopped.
 
@@ -96,11 +99,11 @@ Every button and menu entry plays `click.wav`; buttons that open an input window
 | CPU | 64-bit dual-core, 1.6 GHz | Quad-core 2.0 GHz |
 | RAM | 1 GB (2 GB with local AI) | 4 GB |
 | Disk | 40 MB without AI · ~450 MB with Q4_0 | 1 GB free |
-| GPU | OpenGL 2.0 or Mesa software rendering | OpenGL 3.3 |
+| GPU | Vulkan 1.0+ or OpenGL 2.0, with Mesa software rendering fallback | Vulkan 1.1+ or OpenGL 3.3 |
 | Display | 1024 × 600 | — |
 | OS | Linux (X11 or Wayland), Windows 10, macOS 11 | Debian 12 / Ubuntu 22.04+, Windows 11, macOS 13+ |
 
-Linux libraries and helpers: `libgl1`, `libx11-6`, `libxkbcommon0`, `libfontconfig1`, `libwebkit2gtk-4.1-0`, `curl`, `ffmpeg`/`ffprobe`, `mpv`, `pipewire-bin` or `pulseaudio-utils`, and `yad` or `zenity`. `git` is optional for the Git panel.
+Linux libraries and helpers: `libgl1`, `libx11-6`, `libxkbcommon0`, `libfontconfig1`, `libwebkit2gtk-4.1-0`, `curl`, `ffmpeg`/`ffprobe`, `mpv`, `pipewire-bin` or `pulseaudio-utils`, and `yad` or `zenity`. `libvulkan1` and a Vulkan driver (`mesa-vulkan-drivers` or the GPU vendor's driver) are optional and enable the Vulkan renderer. `git` is optional for the Git panel.
 
 ---
 
@@ -154,7 +157,7 @@ cargo build --release --offline --bins   # binaries in target/release/
 cargo test --offline
 ```
 
-Run it with `./target/release/kodemo [folder]`. If the GPU driver refuses a context, Kodemo relaunches with Mesa's software renderer; force it with `kodemo --software`. See `kodemo --help` for all options.
+Run it with `./target/release/kodemo [folder]`. Kodemo uses Vulkan when a hardware Vulkan driver is present and falls back to OpenGL (then Mesa's software renderer) when it is not. Force a backend with `kodemo --vulkan`, `kodemo --opengl` or `kodemo --software`. See `kodemo --help` for all options.
 
 ---
 
@@ -180,6 +183,7 @@ Settings live in `~/.config/kodemo/settings.json` (or `$XDG_CONFIG_HOME/kodemo/s
 | `KODEMO_CONFIG_DIR` | Use a different settings folder |
 | `KODEMO_WEBVIEW_HELPER` | Point at a specific `kodemo-webview` binary |
 | `KODEMO_LLAMA_SERVER` | Point at a specific `llama-server` binary |
+| `KODEMO_RENDERER` | `vulkan` or `opengl`; unset picks Vulkan when a hardware Vulkan driver is present |
 | `KODEMO_SOFTWARE_CHILD` | Internal flag for the software-rendering relaunch |
 | `LIBGL_ALWAYS_SOFTWARE=1` | Force Mesa's software renderer |
 
@@ -197,7 +201,9 @@ Models are discovered in `~/.local/share/kodemo/models/`; `llama-server` in `~/.
 | + WebView showing a site | **~700 MB** |
 | After AI unload + WebView suspend | **~120 MB** |
 
-*RSS for the whole process tree on Linux (Mesa OpenGL). The CPU/RAM readout in the top bar sums every Kodemo process and its subprocesses: all Kodemo windows, the WebView helper, the Qwen server and any terminal child.*
+*RSS for the whole process tree on Linux (Vulkan when available, otherwise Mesa OpenGL). The CPU/RAM readout in the top bar sums every Kodemo process and its subprocesses: all Kodemo windows, the WebView helper, the Qwen server and any terminal child.*
+
+Kodemo picks the Vulkan renderer (wgpu) automatically when a hardware Vulkan driver is present; the installer uses the same choice. If Vulkan cannot open a window, Kodemo retries with OpenGL and then Mesa's software renderer. Expensive per-frame work is cached: resolved themes (including wallpaper-derived palettes), minimap bars, installer theme swatches and the installer backdrop texture are rebuilt only when their inputs change.
 
 ---
 
@@ -211,6 +217,11 @@ Models are discovered in `~/.local/share/kodemo/models/`; `llama-server` in `~/.
 - **Completion popup fix** — each suggestion is drawn once; one loop owns the rows.
 - **More snippets** — 9 Bootstrap, 10 Tailwind and 66 code snippets with colon triggers.
 - **Translation-sized buttons** — Run, CSS Apply and the wizard footer buttons measure their label.
+- **Vulkan renderer** — wgpu Vulkan rendering replaces OpenGL automatically when a hardware Vulkan driver is available, for both the IDE and the installer, with OpenGL and software fallbacks.
+- **Faster rendering** — cached theme palettes, minimap bars, installer theme swatches and a single textured installer backdrop cut repeated per-frame work in both windows.
+- **High Contrast and Accessibility mode** — a black/white/yellow theme plus an Accessibility setting that locks that theme, disables animations and enlarges text by 30 %.
+- **Terminal scrolling** — eased wheel and trackpad scrolling, scrollbar dragging while following output, keyboard paging and automatic return to live output on a new command.
+- **Setup completion sound** — the “Your setup is done!” window plays its success cue reliably, including from the package post-install step.
 - **Focus Mode** — a setting that hides the side panels, status bar and tabs until the mouse touches the matching window edge.
 - **Theme from wallpaper** — builds a complete Kodemo theme from the dominant colours of the editor wallpaper.
 - **Setup wizard refresh** — theme swatch grid, live preview, AI option cards with a live size estimate and an install checklist.

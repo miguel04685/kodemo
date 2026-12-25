@@ -41,10 +41,29 @@ struct SetupApp {
     /// Kodemo icon asset for the header, loaded once from the 1024 px source
     /// with mipmaps so it stays sharp at every DPI.
     icon: Option<egui::TextureHandle>,
+    /// Cached resolved palette. Resolving a wallpaper-derived theme reads the
+    /// image metadata, so it runs only when the theme or wallpaper changes.
+    palette: theme::ThemePalette,
+    palette_key: (String, Option<String>, bool),
+    /// Theme swatch palettes, resolved once instead of cloning every built-in
+    /// theme on every frame of the Appearance step.
+    theme_swatches: Vec<(&'static str, theme::ThemePalette)>,
+    /// Pre-rendered ambient glow behind the wizard, keyed by accent colour,
+    /// info colour and window size: one textured quad instead of 30 large
+    /// translucent circles every frame.
+    backdrop: Option<egui::TextureHandle>,
+    backdrop_key: (Color32, Color32, u32, u32),
 }
 
-pub fn run() {
-    let settings = Settings::load();
+fn palette_key(settings: &Settings) -> (String, Option<String>, bool) {
+    (
+        settings.theme.clone(),
+        settings.editor_wallpaper.clone(),
+        settings.accessibility,
+    )
+}
+
+fn setup_viewport() -> egui::ViewportBuilder {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Kodemo — setup")
         .with_inner_size([900.0, 680.0])
@@ -53,45 +72,79 @@ pub fn run() {
     if let Some(icon) = crate::window_icon() {
         viewport = viewport.with_icon(icon);
     }
-    let options = eframe::NativeOptions {
-        viewport,
+    viewport
+}
+
+fn setup_creator(settings: Settings, finished: Arc<AtomicBool>) -> eframe::AppCreator<'static> {
+    Box::new(move |cc| {
+        theme::install_fonts_with_family(
+            &cc.egui_ctx,
+            settings.ui_font_size(),
+            settings.ui_font_size() * 0.92,
+            &settings.font_family,
+        );
+        let icon = texture(
+            &cc.egui_ctx,
+            include_bytes!("../assets/kodemo-icon.png"),
+            "kodemo-setup-icon",
+        );
+        let palette = theme::resolve(&settings);
+        let palette_key = palette_key(&settings);
+        let theme_swatches = theme::theme_names()
+            .iter()
+            .filter_map(|name| theme::builtin(name).map(|palette| (*name, palette)))
+            .collect();
+        let applied_font_family = settings.font_family.clone();
+        Ok(Box::new(SetupApp {
+            settings,
+            step: 0,
+            finished,
+            queue: VecDeque::new(),
+            current: None,
+            error: None,
+            started: false,
+            step_changed_at: std::time::Instant::now(),
+            planned: Vec::new(),
+            completed: 0,
+            applied_font_family,
+            font_changed_at: std::time::Instant::now(),
+            icon,
+            palette,
+            palette_key,
+            theme_swatches,
+            backdrop: None,
+            backdrop_key: (Color32::TRANSPARENT, Color32::TRANSPARENT, 0, 0),
+        }))
+    })
+}
+
+pub fn run() {
+    let settings = Settings::load();
+    let finished = Arc::new(AtomicBool::new(false));
+    let mut options = eframe::NativeOptions {
+        viewport: setup_viewport(),
         ..Default::default()
     };
-    let finished = Arc::new(AtomicBool::new(false));
-    let finished_for_window = finished.clone();
-    let _ = eframe::run_native(
+    let vulkan = crate::render::configure(&mut options, crate::render::software_env(), true);
+    let result = eframe::run_native(
         "Kodemo setup",
         options,
-        Box::new(move |cc| {
-            theme::install_fonts_with_family(
-                &cc.egui_ctx,
-                settings.ui_font_size(),
-                settings.ui_font_size() * 0.92,
-                &settings.font_family,
-            );
-            let icon = texture(
-                &cc.egui_ctx,
-                include_bytes!("../assets/kodemo-icon.png"),
-                "kodemo-setup-icon",
-            );
-            let applied_font_family = settings.font_family.clone();
-            Ok(Box::new(SetupApp {
-                settings,
-                step: 0,
-                finished: finished_for_window,
-                queue: VecDeque::new(),
-                current: None,
-                error: None,
-                started: false,
-                step_changed_at: std::time::Instant::now(),
-                planned: Vec::new(),
-                completed: 0,
-                applied_font_family,
-                font_changed_at: std::time::Instant::now(),
-                icon,
-            }))
-        }),
+        setup_creator(settings.clone(), finished.clone()),
     );
+    if result.is_err() && vulkan {
+        // The driver advertised Vulkan but refused the surface: retry the
+        // same window on OpenGL instead of silently leaving setup unopened.
+        let mut options = eframe::NativeOptions {
+            viewport: setup_viewport(),
+            ..Default::default()
+        };
+        options.renderer = eframe::Renderer::Glow;
+        let _ = eframe::run_native(
+            "Kodemo setup",
+            options,
+            setup_creator(settings, finished.clone()),
+        );
+    }
     if finished.load(Ordering::Relaxed) {
         run_done();
     }
@@ -112,14 +165,19 @@ impl eframe::App for SetupApp {
             self.font_changed_at = std::time::Instant::now();
             ctx.request_repaint();
         }
-        let palette = theme::resolve(&self.settings);
+        let key = palette_key(&self.settings);
+        if key != self.palette_key {
+            self.palette = theme::resolve(&self.settings);
+            self.palette_key = key;
+        }
+        let palette = self.palette.clone();
         if self.current.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(palette.bg))
             .show(ctx, |ui| {
-                paint_backdrop(ui, &palette);
+                self.paint_backdrop(ui, &palette);
                 let width = ui.available_width().min(780.0);
                 let height = ui.available_height();
                 ui.horizontal(|ui| {
@@ -383,7 +441,7 @@ impl SetupApp {
                     / columns as f32)
                     .max(120.0);
                 let mut chosen: Option<String> = None;
-                let names: Vec<&'static str> = theme::theme_names().to_vec();
+                let names = theme::theme_names();
                 egui::Grid::new("setup-theme-grid")
                     .num_columns(columns)
                     .spacing([gap, gap])
@@ -392,14 +450,18 @@ impl SetupApp {
                             let selected = self.settings.theme == *name;
                             let display = crate::i18n::theme_name(self.settings.lang, name);
                             let swatch = if *name == "Wallpaper" {
-                                palette.clone()
+                                palette
                             } else {
-                                theme::builtin(name).unwrap_or_else(|| palette.clone())
+                                self.theme_swatches
+                                    .iter()
+                                    .find(|(cached, _)| cached == name)
+                                    .map(|(_, palette)| palette)
+                                    .unwrap_or(palette)
                             };
                             if theme_tile(
                                 ui,
                                 &display,
-                                &swatch,
+                                swatch,
                                 selected,
                                 Vec2::new(tile_w, 42.0),
                             )
@@ -439,7 +501,7 @@ impl SetupApp {
                     }
                 });
                 ui.add_space(12.0);
-                self.preview(ui);
+                self.preview(ui, palette);
                 ui.add_space(10.0);
                 ui.label(
                     RichText::new(if pt { "RENDERIZAÇÃO" } else { "RENDERING" })
@@ -454,7 +516,7 @@ impl SetupApp {
                         ui,
                         !self.settings.software_rendering,
                         if pt { "Hardware (recomendado)" } else { "Hardware (recommended)" },
-                        if pt { "Placa de vídeo · mais rápido" } else { "GPU via OpenGL · fastest" },
+                        if pt { "Placa de vídeo · Vulkan/OpenGL" } else { "GPU via Vulkan/OpenGL · fastest" },
                         palette,
                         Vec2::new(tile_w, 50.0),
                     )
@@ -479,8 +541,7 @@ impl SetupApp {
         );
     }
 
-    fn preview(&self, ui: &mut egui::Ui) {
-        let palette = theme::resolve(&self.settings);
+    fn preview(&self, ui: &mut egui::Ui, palette: &theme::ThemePalette) {
         let pt = self.pt();
         Frame::NONE
             .stroke(Stroke::new(1.0_f32, palette.border_strong))
@@ -1002,6 +1063,36 @@ impl SetupApp {
         );
     }
 
+    /// Draw the cached ambient glow. The texture is rebuilt only when the
+    /// theme accent or the window size changes.
+    fn paint_backdrop(&mut self, ui: &egui::Ui, palette: &theme::ThemePalette) {
+        let rect = ui.max_rect();
+        let key = (
+            palette.accent,
+            palette.info,
+            rect.width().round().max(1.0) as u32,
+            rect.height().round().max(1.0) as u32,
+        );
+        if self.backdrop_key != key || self.backdrop.is_none() {
+            let image = backdrop_image(
+                key.2 as f32,
+                key.3 as f32,
+                palette.accent,
+                palette.info,
+            );
+            self.backdrop = Some(ui.ctx().load_texture(
+                "kodemo-setup-backdrop",
+                image,
+                egui::TextureOptions::LINEAR,
+            ));
+            self.backdrop_key = key;
+        }
+        if let Some(texture) = &self.backdrop {
+            let uv = egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+            ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
+        }
+    }
+
     fn start_queue(&mut self) {
         self.queue.clear();
         self.planned.clear();
@@ -1187,31 +1278,70 @@ impl SetupApp {
     }
 }
 
-/// Soft ambient glow behind the wizard, drawn once per frame from the current
-/// theme accent so it changes with the theme the user picks.
-fn paint_backdrop(ui: &egui::Ui, palette: &theme::ThemePalette) {
-    let rect = ui.max_rect();
-    let painter = ui.painter();
+/// Rasterize the soft ambient glow once into a small texture. It reproduces
+/// the same 30 translucent circles the wizard used to paint every frame, but
+/// as one textured quad the GPU can draw in a single pass.
+fn backdrop_image(rect_w: f32, rect_h: f32, accent: Color32, info: Color32) -> egui::ColorImage {
+    let width = ((rect_w / 4.0).ceil() as usize).clamp(24, 320);
+    let height = ((rect_h / 4.0).ceil() as usize).clamp(24, 320);
+    let mut pixels = vec![0.0f32; width * height * 4];
+    let sx = rect_w / width as f32;
+    let sy = rect_h / height as f32;
+    let mut circles: Vec<(f32, f32, f32, Color32, u8)> = Vec::with_capacity(30);
     for index in 0..16 {
         let t = index as f32 / 15.0;
-        let radius = 420.0 - t * 340.0;
-        let alpha = (3.0 + t * 13.0) as u8;
-        painter.circle_filled(
-            Pos2::new(rect.right() - 30.0, rect.top() + 4.0),
-            radius,
-            theme::alpha(palette.accent, alpha),
-        );
+        circles.push((
+            rect_w - 30.0,
+            4.0,
+            420.0 - t * 340.0,
+            accent,
+            (3.0 + t * 13.0) as u8,
+        ));
     }
     for index in 0..14 {
         let t = index as f32 / 13.0;
-        let radius = 360.0 - t * 290.0;
-        let alpha = (2.0 + t * 9.0) as u8;
-        painter.circle_filled(
-            Pos2::new(rect.left() + 20.0, rect.bottom() - 10.0),
-            radius,
-            theme::alpha(palette.info, alpha),
-        );
+        circles.push((
+            20.0,
+            rect_h - 10.0,
+            360.0 - t * 290.0,
+            info,
+            (2.0 + t * 9.0) as u8,
+        ));
     }
+    for y in 0..height {
+        let py = (y as f32 + 0.5) * sy;
+        for x in 0..width {
+            let px = (x as f32 + 0.5) * sx;
+            let index = y * width + x;
+            for &(cx, cy, radius, color, alpha) in &circles {
+                let dx = px - cx;
+                let dy = py - cy;
+                if dx * dx + dy * dy <= radius * radius {
+                    blend_pixel(&mut pixels, index, color, alpha);
+                }
+            }
+        }
+    }
+    let bytes: Vec<u8> = pixels
+        .iter()
+        .map(|value| value.round().clamp(0.0, 255.0) as u8)
+        .collect();
+    egui::ColorImage::from_rgba_unmultiplied([width, height], &bytes)
+}
+
+fn blend_pixel(pixels: &mut [f32], index: usize, color: Color32, alpha: u8) {
+    let sa = alpha as f32 / 255.0;
+    let base = index * 4;
+    let da = pixels[base + 3];
+    let out_a = sa + da * (1.0 - sa);
+    if out_a <= 0.0 {
+        return;
+    }
+    let keep = da * (1.0 - sa);
+    pixels[base] = (color.r() as f32 * sa + pixels[base] * keep) / out_a;
+    pixels[base + 1] = (color.g() as f32 * sa + pixels[base + 1] * keep) / out_a;
+    pixels[base + 2] = (color.b() as f32 * sa + pixels[base + 2] * keep) / out_a;
+    pixels[base + 3] = out_a;
 }
 
 /// A thin multi-colour bar used for the step progress line.
@@ -1682,8 +1812,7 @@ fn launch_kodemo() -> std::io::Result<()> {
     command.spawn().map(|_| ())
 }
 
-pub fn run_done() {
-    crate::sound::play(crate::sound::Sound::Success);
+fn done_viewport() -> egui::ViewportBuilder {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Kodemo — setup complete")
         .with_inner_size([720.0, 520.0])
@@ -1692,25 +1821,39 @@ pub fn run_done() {
     if let Some(icon) = crate::window_icon() {
         viewport = viewport.with_icon(icon);
     }
-    let options = eframe::NativeOptions {
-        viewport,
+    viewport
+}
+
+fn done_creator() -> eframe::AppCreator<'static> {
+    Box::new(|cc| {
+        theme::install_fonts(&cc.egui_ctx, 14.0, 13.0);
+        Ok(Box::new(DoneApp {
+            jump: texture(
+                &cc.egui_ctx,
+                include_bytes!("../assets/kodemi-jump.png"),
+                "kodemi-jump",
+            ),
+            opened: false,
+            error: None,
+            started: std::time::Instant::now(),
+        }))
+    })
+}
+
+pub fn run_done() {
+    crate::sound::play(crate::sound::Sound::Success);
+    let mut options = eframe::NativeOptions {
+        viewport: done_viewport(),
         ..Default::default()
     };
-    let _ = eframe::run_native(
-        "Kodemo setup",
-        options,
-        Box::new(|cc| {
-            theme::install_fonts(&cc.egui_ctx, 14.0, 13.0);
-            Ok(Box::new(DoneApp {
-                jump: texture(
-                    &cc.egui_ctx,
-                    include_bytes!("../assets/kodemi-jump.png"),
-                    "kodemi-jump",
-                ),
-                opened: false,
-                error: None,
-                started: std::time::Instant::now(),
-            }))
-        }),
-    );
+    let vulkan = crate::render::configure(&mut options, crate::render::software_env(), true);
+    let result = eframe::run_native("Kodemo setup", options, done_creator());
+    if result.is_err() && vulkan {
+        let mut options = eframe::NativeOptions {
+            viewport: done_viewport(),
+            ..Default::default()
+        };
+        options.renderer = eframe::Renderer::Glow;
+        let _ = eframe::run_native("Kodemo setup", options, done_creator());
+    }
 }
